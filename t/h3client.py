@@ -7,6 +7,7 @@ h3client.py [options] HOST PORT PATH [PATH...]
   -H 'Name: value' extra request header (repeatable)
   --authority A    :authority (default HOST:PORT)
   --out DIR        write each response body to DIR/<n>
+  --cert F --key K a client certificate
 All PATHs go over one QUIC connection, concurrently. One line per request
 is printed: "<n> <status> <body length> <sha256 of body>", then the
 headers of the first response as "h: name: value" lines.
@@ -60,6 +61,7 @@ async def main():
     ap.add_argument("host"); ap.add_argument("port", type=int); ap.add_argument("paths", nargs="+")
     ap.add_argument("-X", default="GET"); ap.add_argument("-d"); ap.add_argument("-H", action="append", default=[])
     ap.add_argument("--authority"); ap.add_argument("--out"); ap.add_argument("--cafile")
+    ap.add_argument("--cert"); ap.add_argument("--key")
     a = ap.parse_args()
     if a.X == "HEAD":
         # aioquic checks Content-Length against the body without knowing
@@ -70,6 +72,8 @@ async def main():
         cfg.load_verify_locations(a.cafile)
     else:
         cfg.verify_mode = ssl.CERT_NONE
+    if a.cert:
+        cfg.load_cert_chain(a.cert, a.key)     # a client certificate
     body = open(a.d, "rb").read() if a.d else b""
     headers = [tuple(x.strip() for x in h.split(":", 1)) for h in a.H]
     authority = a.authority or (f"[{a.host}]:{a.port}" if ":" in a.host else f"{a.host}:{a.port}")

@@ -170,6 +170,12 @@ func Cannoli_Server_apply_settings(scalar $server_ref, hash %config) void {
     $server_ref->{"ssl_ciphers"} = Cannoli::Config::get_str(%config, "ssl.ciphers", "");
     $server_ref->{"ssl_ciphersuites"} = Cannoli::Config::get_str(%config, "ssl.ciphersuites", "");
     $server_ref->{"ssl_ocsp"} = Cannoli::Config::get_str(%config, "ssl.ocsp_response", "");
+    # client certificates: ssl.verify_client = off | optional | on
+    my str $vc = lc(Cannoli::Config::get_str(%config, "ssl.verify_client", "off"));
+    $server_ref->{"ssl_verify_client"} = $vc eq "on" ? 2 : ($vc eq "optional" ? 1 : 0);
+    $server_ref->{"ssl_client_ca"} = Cannoli::Config::get_str(%config, "ssl.client_ca", "");
+    $server_ref->{"ssl_client_crl"} = Cannoli::Config::get_str(%config, "ssl.client_crl", "");
+    $server_ref->{"ssl_verify_depth"} = Cannoli::Config::get_int(%config, "ssl.verify_depth", 1);
 }
 
 func Cannoli_Server_new(hash %config) scalar {
@@ -516,6 +522,14 @@ func Cannoli_Server_create_ssl_socket(scalar $server_ref) scalar {
     my scalar $ssl_server = Cannoli::TLS::server_host($host, $ssl_port, $cert, $key, $tls_backlog);
     if ($ssl_server == 0) { $ssl_server = undef; }
     if (defined($ssl_server)) {
+        # client certificates first: configure() and tls_extras() apply them
+        my str $cv_err = Cannoli::TLS::set_client_auth($server_ref->{"ssl_verify_client"}, $server_ref->{"ssl_client_ca"},
+                                                       $server_ref->{"ssl_client_crl"}, $server_ref->{"ssl_verify_depth"});
+        if (length($cv_err) > 0) {
+            say("Error: TLS client certificates: " . $cv_err);
+            Cannoli::TLS::close_conn($ssl_server);
+            return undef;
+        }
         # full certificate chain, protocol floor, ciphers, ALPN
         my str $tls_err = Cannoli::TLS::configure($ssl_server, $cert, $key, $server_ref->{"ssl_min_version"},
                                                   $server_ref->{"ssl_ciphers"}, $server_ref->{"ssl_ciphersuites"});
@@ -2567,6 +2581,13 @@ func Cannoli_Server_apply_client_info(scalar $server_ref, scalar $conn, scalar $
     $req->{"peer_addr"} = $peer;
     $req->{"remote_addr"} = $peer;
     $req->{"scheme"} = $conn->{"tls"} == 1 ? "https" : "http";
+    # the client certificate (ssl.verify_client), read once per connection
+    if ($conn->{"tls"} == 1 && $server_ref->{"ssl_verify_client"} > 0) {
+        if (!exists(%{$conn}, "client_cert")) {
+            $conn->{"client_cert"} = exists(%{$conn}, "ssl") ? Cannoli::TLS::client_info($conn->{"ssl"}) : {"verify" => "NONE"};
+        }
+        $req->{"ssl_client"} = $conn->{"client_cert"};
+    }
 
     my str $trusted = $server_ref->{"trusted_proxies"};
     if (length($trusted) == 0 || ::ip_in_list($peer, $trusted) == 0) { return; }
@@ -2725,6 +2746,15 @@ func Cannoli_Server_dispatch(scalar $server_ref, scalar $req_ref) scalar {
     my scalar $c = undef;
     my scalar $after_func = undef;
 
+    # ssl.verify_client = on: every HTTPS request needs a verified client
+    # certificate (400, as nginx)
+    if ($server_ref->{"ssl_verify_client"} == 2 && ("" . ($req{"scheme"} // "")) eq "https") {
+        my str $cv = exists(%req, "ssl_client") ? ("" . $req{"ssl_client"}->{"verify"}) : "NONE";
+        if ($cv ne "SUCCESS") {
+            my hash %r400 = Cannoli::Response::error_page(400, $cv eq "NONE" ? "No required SSL certificate was sent" : "The SSL certificate error");
+            return {"res" => \%r400, "c" => undef, "after" => undef};
+        }
+    }
     # Admin endpoint (supports /__admin and /__admin/action). Access is
     # decided by the socket peer, never by forwarded headers.
     my str $admin_path = $server_ref->{"admin_path"};
@@ -3506,7 +3536,8 @@ func Cannoli_Server_quic_credentials(scalar $server_ref, scalar $edge, str $cert
             if (exists(%{$v}, "cert") && exists(%{$v}, "key")) { push(@vh, {"cert" => $v->{"cert"}, "key" => $v->{"key"}}); }
         }
     }
-    return Cannoli::Http3::credentials($cert, $key, \@vh);
+    my str $cca = $server_ref->{"ssl_verify_client"} > 0 ? ("" . $server_ref->{"ssl_client_ca"}) : "";
+    return Cannoli::Http3::credentials($cert, $key, \@vh, $cca, "" . $server_ref->{"ssl_client_crl"}, $server_ref->{"ssl_verify_depth"});
 }
 
 func Cannoli_Server_is_quic(scalar $server_ref, int $pid) int {
@@ -3828,6 +3859,14 @@ func Cannoli_Server_reload_config(scalar $server_ref) int {
     # listener's context before forking the new generation; keep the old
     # ones if anything is wrong.
     if (defined($server_ref->{"ssl_server"})) {
+        my str $cvm = lc(Cannoli::Config::get_str(%cfg, "ssl.verify_client", "off"));
+        my str $cv_err = Cannoli::TLS::set_client_auth($cvm eq "on" ? 2 : ($cvm eq "optional" ? 1 : 0),
+            Cannoli::Config::get_str(%cfg, "ssl.client_ca", ""), Cannoli::Config::get_str(%cfg, "ssl.client_crl", ""),
+            Cannoli::Config::get_int(%cfg, "ssl.verify_depth", 1));
+        if (length($cv_err) > 0) {
+            Cannoli::Log::error("SIGHUP: TLS client certificates failed, keeping the running configuration: " . $cv_err);
+            return 0;
+        }
         my str $tls_err = Cannoli::TLS::configure($server_ref->{"ssl_server"},
             Cannoli::Config::get_str(%cfg, "ssl.cert", ""), Cannoli::Config::get_str(%cfg, "ssl.key", ""),
             Cannoli::Config::get_str(%cfg, "ssl.min_version", "1.2"),

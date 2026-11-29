@@ -58,6 +58,7 @@ __C__ {
 #include <nghttp3/nghttp3.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
+#include <gnutls/x509.h>
 
 #define Q3_SCIDLEN 18
 #define Q3_MAX_CIDS 16
@@ -93,12 +94,15 @@ typedef struct q3_conn {
     int64_t buffered;
     int64_t serial;
     int64_t nrequests;      /* requests begun on this connection */
+    int cc_done;            /* the client certificate fields below are filled in */
+    char *cc_verify, *cc_sdn, *cc_idn, *cc_serial, *cc_fp1, *cc_fp256, *cc_pem, *cc_vs, *cc_ve;
     struct q3_conn *next;
 } q3_conn;
 
 typedef struct q3_engine {
     int fd, family;
     int relay;              /* unix datagram socket to the other generation, or -1 */
+    int client_cert;        /* ssl.verify_client: request a client certificate */
     int draining;           /* SIGTERM: GOAWAY sent, new connections relayed */
     int final_goaway;       /* the final GOAWAY (a second after the notice) */
     ngtcp2_tstamp drain_at;
@@ -460,7 +464,69 @@ static int q3_client_hello_cb(gnutls_session_t s, unsigned int htype, unsigned w
     return 0;
 }
 
+/* The client certificate of a connection, once: verify status (nginx's
+ * SUCCESS / FAILED:reason / NONE), names (RFC 4514, as OpenSSL's RFC 2253
+ * output on the TCP side), serial, fingerprints, PEM, validity. */
+static char *q3_hex(const unsigned char *d, size_t n) {
+    static const char hx[] = "0123456789abcdef";
+    char *o = malloc(n * 2 + 1);
+    for (size_t i = 0; i < n; i++) { o[i * 2] = hx[d[i] >> 4]; o[i * 2 + 1] = hx[d[i] & 15]; }
+    o[n * 2] = 0;
+    return o;
+}
+
+static char *q3_time(time_t t) {
+    char b[64]; struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(b, sizeof(b), "%b %e %H:%M:%S %Y GMT", &tm);
+    return strdup(b);
+}
+
+static void q3_client_cert(q3_conn *c) {
+    if (c->cc_done) return;
+    c->cc_done = 1;
+    unsigned int n = 0;
+    const gnutls_datum_t *certs = gnutls_certificate_get_peers(c->tls, &n);
+    if (!certs || n == 0) { c->cc_verify = strdup("NONE"); return; }
+    unsigned int status = 0;
+    int rv = gnutls_certificate_verify_peers2(c->tls, &status);
+    if (rv < 0) {
+        char b[256]; snprintf(b, sizeof(b), "FAILED:%s", gnutls_strerror(rv)); c->cc_verify = strdup(b);
+    } else if (status != 0) {
+        gnutls_datum_t out = { NULL, 0 };
+        char b[512];
+        if (gnutls_certificate_verification_status_print(status, GNUTLS_CRT_X509, &out, 0) == 0 && out.data) {
+            snprintf(b, sizeof(b), "FAILED:%s", (char *)out.data); gnutls_free(out.data);
+        } else snprintf(b, sizeof(b), "FAILED:certificate verify failed");
+        c->cc_verify = strdup(b);
+    } else c->cc_verify = strdup("SUCCESS");
+    gnutls_x509_crt_t x;
+    if (gnutls_x509_crt_init(&x) != 0) return;
+    if (gnutls_x509_crt_import(x, &certs[0], GNUTLS_X509_FMT_DER) == 0) {
+        gnutls_datum_t d = { NULL, 0 };
+        if (gnutls_x509_crt_get_dn3(x, &d, 0) == 0) { c->cc_sdn = strndup((char *)d.data, d.size); gnutls_free(d.data); }
+        if (gnutls_x509_crt_get_issuer_dn3(x, &d, 0) == 0) { c->cc_idn = strndup((char *)d.data, d.size); gnutls_free(d.data); }
+        unsigned char buf[64]; size_t bl = sizeof(buf);
+        if (gnutls_x509_crt_get_serial(x, buf, &bl) == 0) {
+            size_t st = 0; while (st + 1 < bl && buf[st] == 0) st++;   /* as OpenSSL's BN_bn2hex: no leading zeros */
+            char *h = q3_hex(buf + st, bl - st);
+            for (char *p = h; *p; p++) if (*p >= 'a') *p -= 32;
+            c->cc_serial = h;
+        }
+        bl = sizeof(buf);
+        if (gnutls_x509_crt_get_fingerprint(x, GNUTLS_DIG_SHA1, buf, &bl) == 0) c->cc_fp1 = q3_hex(buf, bl);
+        bl = sizeof(buf);
+        if (gnutls_x509_crt_get_fingerprint(x, GNUTLS_DIG_SHA256, buf, &bl) == 0) c->cc_fp256 = q3_hex(buf, bl);
+        if (gnutls_x509_crt_export2(x, GNUTLS_X509_FMT_PEM, &d) == 0) { c->cc_pem = strndup((char *)d.data, d.size); gnutls_free(d.data); }
+        c->cc_vs = q3_time(gnutls_x509_crt_get_activation_time(x));
+        c->cc_ve = q3_time(gnutls_x509_crt_get_expiration_time(x));
+    }
+    gnutls_x509_crt_deinit(x);
+}
+
 static void q3_free_conn(q3_conn *c) {
+    free(c->cc_verify); free(c->cc_sdn); free(c->cc_idn); free(c->cc_serial); free(c->cc_fp1); free(c->cc_fp256);
+    free(c->cc_pem); free(c->cc_vs); free(c->cc_ve);
     while (c->streams) { q3_stream *n = c->streams->next; q3_free_stream(c->streams); c->streams = n; }
     if (c->h3) nghttp3_conn_del(c->h3);
     if (c->qc) ngtcp2_conn_del(c->qc);
@@ -543,6 +609,9 @@ static q3_conn *q3_new_conn(q3_engine *e, const ngtcp2_pkt_hd *hd, const ngtcp2_
         || ngtcp2_crypto_gnutls_configure_server_session(c->tls) != 0
         || gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, e->cred) != 0) { q3_free_conn(c); return NULL; }
     gnutls_handshake_set_hook_function(c->tls, GNUTLS_HANDSHAKE_CLIENT_HELLO, GNUTLS_HOOK_POST, q3_client_hello_cb);
+    /* ssl.verify_client: ask for a certificate; the handshake goes on
+     * without one or with a bad one (the request decides, as over TCP) */
+    if (e->client_cert) gnutls_certificate_server_set_request(c->tls, GNUTLS_CERT_REQUEST);
     /* no 0-RTT: tickets then carry no early_data extension (QUIC allows
      * only 0xffffffff there, and BoringSSL rejects anything else) */
     c->ref.get_conn = q3_get_conn;
@@ -782,9 +851,17 @@ func Cannoli_Http3_bind(str $host, int $port) int {
 # privilege drop: the listener's pair first (the default), then each
 # vhost's, which GnuTLS picks by SNI. 0 (and a message on stderr) when one
 # does not load.
-func Cannoli_Http3_credentials(str $cert, str $key, scalar $vhosts) int {
+func Cannoli_Http3_credentials(str $cert, str $key, scalar $vhosts, str $client_ca = "", str $client_crl = "", int $depth = 1) int {
     my int $h = ::cred_new();
     if ($h == 0) { return 0; }
+    if (length($client_ca) > 0) {
+        my str $cerr = ::cred_client($h, $client_ca, $client_crl, $depth);
+        if (length($cerr) > 0) {
+            say("Error: HTTP/3: client certificates: " . $cerr);
+            ::free_credentials($h);
+            return 0;
+        }
+    }
     my array @pairs = ([$cert, $key]);
     if (defined($vhosts)) {
         foreach my scalar $v (@{$vhosts}) { push(@pairs, ["" . $v->{"cert"}, "" . $v->{"key"}]); }
@@ -809,6 +886,25 @@ func Cannoli_Http3_cred_new() int {
 #endif
     }
     return $h;
+}
+
+# The CAs (and CRLs) client certificates are verified against.
+func Cannoli_Http3_cred_client(int $h, str $ca, str $crl, int $depth) str {
+    my scalar $err = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        gnutls_certificate_credentials_t cr = (gnutls_certificate_credentials_t)(intptr_t)strada_to_int(h);
+        char *a = strada_to_str(ca), *r = strada_to_str(crl);
+        char b[512]; b[0] = 0;
+        int rv = gnutls_certificate_set_x509_trust_file(cr, a, GNUTLS_X509_FMT_PEM);
+        if (rv <= 0) snprintf(b, sizeof(b), "ssl.client_ca %s: %s", a, rv < 0 ? gnutls_strerror(rv) : "no certificates");
+        else if (r && *r && (rv = gnutls_certificate_set_x509_crl_file(cr, r, GNUTLS_X509_FMT_PEM)) < 0) snprintf(b, sizeof(b), "ssl.client_crl %s: %s", r, gnutls_strerror(rv));
+        else gnutls_certificate_set_verify_limits(cr, 16384, (unsigned int)strada_to_int(depth) + 1);
+        if (b[0]) err = strada_new_str(b);
+        free(a); free(r);
+#endif
+    }
+    return "" . $err;
 }
 
 func Cannoli_Http3_cred_add(int $h, str $cert, str $key) str {
@@ -852,7 +948,7 @@ func Cannoli_Http3_relay_pair() scalar {
 }
 
 # Engine for one QUIC process (0 on failure).
-func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $idle_ms, int $max_conns) int {
+func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $idle_ms, int $max_conns, int $client_cert = 0) int {
     my scalar $h = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -860,6 +956,7 @@ func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $id
         if (e) {
             e->fd = (int)strada_to_int(fd);
             e->relay = (int)strada_to_int(relay);
+            e->client_cert = strada_to_int(client_cert) ? 1 : 0;
             struct sockaddr_storage ss; socklen_t sl = sizeof(ss);
             getsockname(e->fd, (struct sockaddr *)&ss, &sl);
             e->family = ss.ss_family;
@@ -1038,6 +1135,7 @@ func Cannoli_Http3_next(int $h) scalar {
     my scalar $raw = "";
     my scalar $err = "";
     my scalar $peer = "";
+    my scalar $cc = "";        # "" or the client certificate fields, joined by 0x1f
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
         q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
@@ -1055,6 +1153,14 @@ func Cannoli_Http3_next(int $h) scalar {
             if (c->remote.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&c->remote)->sin_addr, ip, sizeof(ip));
             else inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&c->remote)->sin6_addr, ip, sizeof(ip));
             peer = strada_new_str(strncmp(ip, "::ffff:", 7) == 0 ? ip + 7 : ip);
+            if (e->client_cert) {
+                q3_client_cert(c);
+                const char *f[9] = { c->cc_verify, c->cc_sdn, c->cc_idn, c->cc_serial, c->cc_fp1, c->cc_fp256, c->cc_pem, c->cc_vs, c->cc_ve };
+                char *t = NULL; size_t tl = 0, tc = 0;
+                for (int i = 0; i < 9; i++) { const char *v = f[i] ? f[i] : ""; q3_append(&t, &tl, &tc, v, strlen(v)); q3_append(&t, &tl, &tc, "\x1f", 1); }
+                cc = strada_new_str_len(t, tl);
+                free(t);
+            }
             if (!*ee) {
                 char *t = NULL; size_t tl = 0, tc = 0;
                 q3_append(&t, &tl, &tc, pick->method, strlen(pick->method));
@@ -1081,7 +1187,16 @@ func Cannoli_Http3_next(int $h) scalar {
 #endif
     }
     if ($id < 0) { return undef; }
-    return {"conn" => $conn, "id" => $id, "raw" => "" . $raw, "error" => "" . $err, "peer" => "" . $peer};
+    my hash %r = ("conn" => $conn, "id" => $id, "raw" => "" . $raw, "error" => "" . $err, "peer" => "" . $peer);
+    if (core::byte_length("" . $cc) > 0) {
+        my array @f = split("\x1f", "" . $cc);
+        my array @names = ("verify", "s_dn", "i_dn", "serial", "fingerprint", "fingerprint_sha256", "cert", "v_start", "v_end");
+        my hash %ci = ();
+        my int $i = 0;
+        while ($i < 9) { $ci{$names[$i]} = $i < scalar(@f) ? $f[$i] : ""; $i = $i + 1; }
+        $r{"client_cert"} = \%ci;
+    }
+    return \%r;
 }
 
 # Answer a stream. $head: "name: value\r\n" lines; the body is $body, or a
@@ -1181,7 +1296,7 @@ func Cannoli_Http3_serve(scalar $server_ref, int $fd, int $cred, int $relay) voi
     $server_ref->{"loop_mode"} = 1;     # handlers park instead of blocking
     my int $idle_ms = $server_ref->{"keep_alive_timeout"} * 1000;
     if ($idle_ms < 30000) { $idle_ms = 30000; }
-    my int $h = ::engine($fd, $cred, $relay, $server_ref->{"max_body_size"}, $idle_ms, 10000);
+    my int $h = ::engine($fd, $cred, $relay, $server_ref->{"max_body_size"}, $idle_ms, 10000, $server_ref->{"ssl_verify_client"} > 0 ? 1 : 0);
     if ($h == 0) { return; }
     my int $parent = core::getppid();
     my int $drain_ms = $server_ref->{"shutdown_timeout"} * 1000;
@@ -1236,6 +1351,7 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
     my hash %req = Cannoli::Request::parse($st->{"raw"});
     $req{"http_version"} = "HTTP/3";
     my scalar $conn = {"peer" => $st->{"peer"}, "tls" => 1, "requests" => 0};
+    if (exists(%{$st}, "client_cert")) { $conn->{"client_cert"} = $st->{"client_cert"}; }
     Cannoli::Server::apply_client_info($server_ref, $conn, \%req);
     my str $request_id = Cannoli::Server::request_id($server_ref, \%req);
     $req{"request_id"} = $request_id;

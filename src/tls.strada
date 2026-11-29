@@ -106,9 +106,70 @@ __C__ {
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
 #include <strings.h>
+#include <openssl/x509v3.h>
+#include <openssl/pem.h>
 typedef struct { int socket_fd; SSL *ssl; SSL_CTX *ctx; } cannoli_ssl_head;
 
 static int cannoli_h2_on = 0;
+
+/* ---- client certificates (ssl.verify_client) ----
+ * One setting for the listener and every SNI context: 0 off, 1 optional,
+ * 2 on. The handshake always completes (the verify callback accepts every
+ * chain; OpenSSL keeps the verification result), so a missing or bad
+ * certificate becomes an HTTP answer, as in nginx, not a TLS alert. */
+static int cannoli_cv_mode = 0;
+static int cannoli_cv_depth = 1;
+static char *cannoli_cv_ca = NULL;
+static char *cannoli_cv_crl = NULL;
+
+static int cannoli_cv_cb(int ok, X509_STORE_CTX *x) { (void)ok; (void)x; return 1; }
+
+static X509_STORE *cannoli_cv_store(const char *ca, const char *crl, char *err, size_t en) {
+    X509_STORE *st = X509_STORE_new();
+    if (!st) { snprintf(err, en, "X509_STORE_new failed"); return NULL; }
+    if (X509_STORE_load_locations(st, ca, NULL) != 1) {
+        snprintf(err, en, "ssl.client_ca %s: no CA certificates could be read", ca);
+        X509_STORE_free(st); return NULL;
+    }
+    if (crl && *crl) {
+        X509_LOOKUP *lu = X509_STORE_add_lookup(st, X509_LOOKUP_file());
+        if (!lu || X509_load_crl_file(lu, crl, X509_FILETYPE_PEM) <= 0) {
+            snprintf(err, en, "ssl.client_crl %s: no CRL could be read (PEM)", crl);
+            X509_STORE_free(st); return NULL;
+        }
+        X509_STORE_set_flags(st, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+    }
+    return st;
+}
+
+/* Apply the client-certificate settings to one context. */
+static int cannoli_cv_apply(SSL_CTX *ctx, char *err, size_t en) {
+    static const unsigned char sid[] = "cannoli";
+    SSL_CTX_set_session_id_context(ctx, sid, sizeof(sid) - 1);
+    if (cannoli_cv_mode == 0 || !cannoli_cv_ca) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        return 1;
+    }
+    X509_STORE *st = cannoli_cv_store(cannoli_cv_ca, cannoli_cv_crl, err, en);
+    if (!st) return 0;
+    SSL_CTX_set_cert_store(ctx, st);                 /* replaces (and frees) the old one */
+    STACK_OF(X509_NAME) *names = SSL_load_client_CA_file(cannoli_cv_ca);
+    if (names) SSL_CTX_set_client_CA_list(ctx, names);  /* the CAs named in the request */
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, cannoli_cv_cb);
+    SSL_CTX_set_verify_depth(ctx, cannoli_cv_depth);
+    return 1;
+}
+
+static void cannoli_name_rfc2253(X509_NAME *n, char *out, size_t on) {
+    out[0] = 0;
+    if (!n) return;
+    BIO *b = BIO_new(BIO_s_mem());
+    if (!b) return;
+    X509_NAME_print_ex(b, n, 0, XN_FLAG_RFC2253);
+    int l = BIO_read(b, out, (int)on - 1);
+    out[l > 0 ? l : 0] = 0;
+    BIO_free(b);
+}
 
 static int cannoli_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                                const unsigned char *in, unsigned int inlen, void *arg) {
@@ -301,6 +362,7 @@ func configure(int $server, str $cert, str $key, str $min_version, str $ciphers,
             } else {
                 SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
                 SSL_CTX_set_alpn_select_cb(ctx, cannoli_alpn_select, NULL);
+                cannoli_cv_apply(ctx, msg, sizeof(msg));
             }
         }
         free(c); free(k); free(mv); free(cl); free(cs);
@@ -343,6 +405,8 @@ func tls_extras(int $server, scalar $vhosts, str $ocsp, str $min_version, str $c
                 SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
                 SSL_CTX_set_alpn_select_cb(ctx, cannoli_alpn_select, NULL);
                 if (!cannoli_load_cert(ctx, c, k, msg, sizeof(msg))) {
+                    SSL_CTX_free(ctx);
+                } else if (!cannoli_cv_apply(ctx, msg, sizeof(msg))) {
                     SSL_CTX_free(ctx);
                 } else if (o && *o && !cannoli_ocsp_set(ctx, o)) {
                     snprintf(msg, sizeof(msg), "ocsp_response %s: not a readable DER OCSP response", o);
@@ -420,6 +484,100 @@ func trust_file(int $conn, str $file) str {
         free(f);
     }
     return "" . $err;
+}
+
+# Client certificates (ssl.verify_client): set before configure() and
+# tls_extras(), which apply them to every context. $mode: 0 off, 1
+# optional, 2 on. "" or an error (the files are checked here).
+func set_client_auth(int $mode, str $ca, str $crl, int $depth) str {
+    my scalar $err = "";
+    __C__ {
+        char msg[300]; msg[0] = 0;
+        char *c = strada_to_str(ca), *r = strada_to_str(crl);
+        int m = (int)strada_to_int(mode);
+        if (m > 0) {
+            X509_STORE *probe = cannoli_cv_store(c, r, msg, sizeof(msg));
+            if (probe) X509_STORE_free(probe);
+        }
+        if (!msg[0]) {
+            free(cannoli_cv_ca); free(cannoli_cv_crl);
+            cannoli_cv_ca = (m > 0 && c && *c) ? strdup(c) : NULL;
+            cannoli_cv_crl = (m > 0 && r && *r) ? strdup(r) : NULL;
+            cannoli_cv_mode = m;
+            cannoli_cv_depth = (int)strada_to_int(depth);
+        }
+        free(c); free(r);
+        err = strada_new_str(msg);
+    }
+    return "" . $err;
+}
+
+# The client certificate of a TLS connection: {"verify" => "SUCCESS" |
+# "FAILED:reason" | "NONE", "s_dn", "i_dn", "serial", "fingerprint" (SHA-1
+# hex, as nginx), "fingerprint_sha256", "cert" (PEM), "v_start", "v_end"}.
+func client_info(int $conn) scalar {
+    my int $expect_fd = ssl::fd($conn);
+    my scalar $verify = "NONE";
+    my scalar $sdn = "";
+    my scalar $idn = "";
+    my scalar $serial = "";
+    my scalar $fp1 = "";
+    my scalar $fp256 = "";
+    my scalar $pem = "";
+    my scalar $vs = "";
+    my scalar $ve = "";
+    __C__ {
+        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        X509 *x = NULL;
+        if (h && h->socket_fd == (int)strada_to_int(expect_fd) && h->ssl) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+            x = SSL_get1_peer_certificate(h->ssl);
+#else
+            x = SSL_get_peer_certificate(h->ssl);
+#endif
+        }
+        if (x) {
+            char buf[2048];
+            long vr = SSL_get_verify_result(h->ssl);
+            if (vr == X509_V_OK) verify = strada_new_str("SUCCESS");
+            else { snprintf(buf, sizeof(buf), "FAILED:%s", X509_verify_cert_error_string(vr)); verify = strada_new_str(buf); }
+            cannoli_name_rfc2253(X509_get_subject_name(x), buf, sizeof(buf)); sdn = strada_new_str(buf);
+            cannoli_name_rfc2253(X509_get_issuer_name(x), buf, sizeof(buf)); idn = strada_new_str(buf);
+            BIGNUM *bn = ASN1_INTEGER_to_BN(X509_get_serialNumber(x), NULL);
+            if (bn) { char *hx = BN_bn2hex(bn); if (hx) { serial = strada_new_str(hx); OPENSSL_free(hx); } BN_free(bn); }
+            unsigned char md[EVP_MAX_MD_SIZE]; unsigned int ml = 0;
+            static const char hexd[] = "0123456789abcdef";
+            if (X509_digest(x, EVP_sha1(), md, &ml)) {
+                for (unsigned int i = 0; i < ml; i++) { buf[i * 2] = hexd[md[i] >> 4]; buf[i * 2 + 1] = hexd[md[i] & 15]; }
+                buf[ml * 2] = 0; fp1 = strada_new_str(buf);
+            }
+            if (X509_digest(x, EVP_sha256(), md, &ml)) {
+                for (unsigned int i = 0; i < ml; i++) { buf[i * 2] = hexd[md[i] >> 4]; buf[i * 2 + 1] = hexd[md[i] & 15]; }
+                buf[ml * 2] = 0; fp256 = strada_new_str(buf);
+            }
+            BIO *b = BIO_new(BIO_s_mem());
+            if (b) {
+                PEM_write_bio_X509(b, x);
+                char *d = NULL; long l = BIO_get_mem_data(b, &d);
+                if (l > 0) pem = strada_new_str_len(d, (size_t)l);
+                BIO_free(b);
+            }
+            b = BIO_new(BIO_s_mem());
+            if (b) {
+                ASN1_TIME_print(b, X509_get0_notBefore(x)); int l = BIO_read(b, buf, sizeof(buf) - 1); buf[l > 0 ? l : 0] = 0; vs = strada_new_str(buf);
+                BIO_free(b);
+            }
+            b = BIO_new(BIO_s_mem());
+            if (b) {
+                ASN1_TIME_print(b, X509_get0_notAfter(x)); int l = BIO_read(b, buf, sizeof(buf) - 1); buf[l > 0 ? l : 0] = 0; ve = strada_new_str(buf);
+                BIO_free(b);
+            }
+            X509_free(x);
+        }
+    }
+    return {"verify" => "" . $verify, "s_dn" => "" . $sdn, "i_dn" => "" . $idn, "serial" => "" . $serial,
+            "fingerprint" => "" . $fp1, "fingerprint_sha256" => "" . $fp256, "cert" => "" . $pem,
+            "v_start" => "" . $vs, "v_end" => "" . $ve};
 }
 
 # Offer h2 in ALPN (server.http2).

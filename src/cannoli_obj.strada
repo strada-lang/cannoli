@@ -73,6 +73,8 @@ func Cannoli_new(hash %req) scalar {
     if (exists(%req, "_cgi")) { $self{"_cgi"} = 1; }
     if (exists(%req, "_h2")) { $self{"_h2"} = 1; }
     if (exists(%req, "script_name")) { $self{"_script_name"} = $req{"script_name"}; }
+    if (exists(%req, "ssl_client")) { $self{"_ssl_client"} = $req{"ssl_client"}; }
+    if (exists(%req, "_vars")) { $self{"_vars"} = $req{"_vars"}; }
     if (exists(%req, "_conn_buffer")) { $self{"_conn_buffer"} = $req{"_conn_buffer"}; }
     if (exists(%req, "_conn")) {
         $self{"_conn"} = $req{"_conn"};
@@ -129,6 +131,30 @@ func Cannoli_method(scalar $self) str {
 
 func Cannoli_path(scalar $self) str {
     return $self->{"_path"};
+}
+
+# The client certificate (ssl.verify_client = optional or on).
+# client_cert_verify(): "SUCCESS", "FAILED:reason" or "NONE".
+func Cannoli_client_cert_verify(scalar $self) str {
+    if (!exists(%{$self}, "_ssl_client")) { return "NONE"; }
+    return "" . $self->{"_ssl_client"}->{"verify"};
+}
+func Cannoli_client_cert_field(scalar $self, str $f) str {
+    if (!exists(%{$self}, "_ssl_client")) { return ""; }
+    my scalar $ci = $self->{"_ssl_client"};
+    return exists(%{$ci}, $f) ? ("" . $ci->{$f}) : "";
+}
+func Cannoli_client_cert_subject(scalar $self) str { return Cannoli::client_cert_field($self, "s_dn"); }
+func Cannoli_client_cert_issuer(scalar $self) str { return Cannoli::client_cert_field($self, "i_dn"); }
+func Cannoli_client_cert_serial(scalar $self) str { return Cannoli::client_cert_field($self, "serial"); }
+func Cannoli_client_cert_fingerprint(scalar $self) str { return Cannoli::client_cert_field($self, "fingerprint_sha256"); }
+func Cannoli_client_cert_pem(scalar $self) str { return Cannoli::client_cert_field($self, "cert"); }
+
+# A variable set by auth_request_set ("" if none).
+func Cannoli_var(scalar $self, str $name) str {
+    if (!exists(%{$self}, "_vars")) { return ""; }
+    my scalar $v = $self->{"_vars"};
+    return exists(%{$v}, $name) ? ("" . $v->{$name}) : "";
 }
 
 func Cannoli_path_info(scalar $self) str {

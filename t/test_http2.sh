@@ -9,7 +9,13 @@ BIN="${BIN:-$ROOT/cannoli}"
 for tool in curl openssl python3; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
 curl --version | grep -q HTTP2 || { echo "SKIP: curl without HTTP/2"; exit 0; }
 nm "$BIN" 2>/dev/null | grep -q nghttp2_session_server_new || { echo "SKIP: built without nghttp2"; exit 0; }
-P=$(( 20000 + RANDOM % 15000 ))
+# four consecutive ports nobody is using (TCP), so a busy machine does not
+# make a server fail to start
+while :; do
+  P=$(( 20000 + RANDOM % 15000 ))
+  busy=0; for q in $P $((P+1)) $((P+2)) $((P+3)); do ss -ltnH "sport = :$q" 2>/dev/null | grep -q . && busy=1; done
+  [ $busy = 0 ] && break
+done
 S="$(mktemp -d)"
 stop() { for pid in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }
 cleanup() { for port in $P $((P+1)) $((P+2)) $((P+3)); do stop $port; done; rm -rf "$S"; }
@@ -64,6 +70,7 @@ CONF
   "$BIN" -c "$S/$mode.conf" -l "$S/app.strada" > "$S/$mode.log" 2>&1 &
   disown
   for _ in $(seq 1 80); do curl -s -o /dev/null "http://127.0.0.1:$HP/n" && break; sleep 0.1; done
+  curl -s -o /dev/null "http://127.0.0.1:$HP/n" || echo "  (the $mode server did not start: $(tail -5 "$S/$mode.log" | tr '\n' ' '))"
   T="https://127.0.0.1:$TP"
   [ "$(curl -sk -m 5 -o /dev/null -w '%{http_version}' "$T/n?i=1")" = 2 ] && pass "TLS: ALPN picks h2" || fail "TLS h2: $(curl -sk -m 5 -o /dev/null -w '%{http_version}' "$T/n?i=1")"
   [ "$(curl -s -m 5 --http2-prior-knowledge -w ' %{http_version}' "http://127.0.0.1:$HP/n?i=2")" = "n=2 2" ] && pass "h2c with prior knowledge" || fail "h2c"

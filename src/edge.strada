@@ -265,8 +265,10 @@ my array @g_loc_keys = ("host", "allow", "deny", "auth_basic", "auth_basic_user_
     "proxy_next_upstream_tries", "proxy_http_version", "proxy_websocket", "proxy_cache", "proxy_cache_valid",
     "proxy_cache_key", "proxy_ssl_verify", "proxy_ssl_name", "proxy_ssl_trusted_certificate",
     "proxy_cache_lock", "proxy_cache_lock_timeout", "proxy_cache_use_stale", "proxy_cache_purge", "fastcgi_pass", "fastcgi_param", "fastcgi_index", "fastcgi_read_timeout",
-    "expires", "client_max_body_size", "priority", "compress");
-my array @g_inherit = ("allow_rules", "auth_realm", "auth_file", "limits", "limit_status", "add_headers", "root", "index");
+    "expires", "client_max_body_size", "compress", "cgi", "cgi_extensions", "cgi_index", "cgi_timeout", "cgi_param",
+    "require_client_cert", "client_cert_subject", "client_cert_issuer", "auth_request", "auth_request_set", "internal");
+my array @g_inherit = ("allow_rules", "auth_realm", "auth_file", "limits", "limit_status", "add_headers", "root", "index",
+    "require_client_cert", "client_cert_subject", "client_cert_issuer", "auth_request", "auth_sets");
 
 func Cannoli_Edge_known_key(str $k) int {
     foreach my str $x (@g_loc_keys) { if ($x eq $k) { return 1; } }
@@ -282,6 +284,7 @@ func Cannoli_Edge_new_loc() scalar {
     $l{"proxy_headers"} = [];
     $l{"proxy_hide"} = [];
     $l{"fastcgi_params"} = [];
+    $l{"cgi_params"} = [];
     $l{"cache_valid"} = [];
     $l{"try_files"} = [];
     $l{"set"} = {};
@@ -291,6 +294,16 @@ func Cannoli_Edge_new_loc() scalar {
 
 # Read the directives of a [location] or [vhost] block into $loc. Errors
 # go to @{$errors} as "file:line: message".
+# "NAME VALUE" -> (NAME, VALUE); "NAME" or 'NAME ""' -> (NAME, "").
+func Cannoli_Edge_name_value(str $v) array {
+    my str $t = trim($v);
+    my int $sp = index($t, " ");
+    if ($sp < 0) { return ($t, ""); }
+    my str $val = trim(substr($t, $sp + 1, length($t) - $sp - 1));
+    if ($val eq "\"\"" || $val eq "''") { $val = ""; }
+    return (substr($t, 0, $sp), $val);
+}
+
 func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, str $where) void {
     foreach my scalar $e (@{$block->{"entries"}}) {
         my str $k = $e->[0];
@@ -341,15 +354,32 @@ func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, st
             if ($sp <= 0) { push(@{$errors}, $at . "add_header needs a name and a value"); next; }
             push(@{$loc->{"add_headers"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
         } elsif ($k eq "proxy_set_header") {
-            my int $sp = index($v, " ");
-            if ($sp <= 0) { push(@{$errors}, $at . "proxy_set_header needs a name and a value"); next; }
-            push(@{$loc->{"proxy_headers"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
+            # NAME VALUE; a NAME alone (or NAME "") is an empty value: for
+            # proxy_set_header that removes the header
+            my array @nv = ::name_value($v);
+            if (length($nv[0]) == 0) { push(@{$errors}, $at . "proxy_set_header needs a name"); next; }
+            push(@{$loc->{"proxy_headers"}}, [$nv[0], $nv[1]]);
         } elsif ($k eq "proxy_hide_header") {
             push(@{$loc->{"proxy_hide"}}, lc($v));
+        } elsif ($k eq "cgi_param") {
+            # NAME VALUE; a NAME alone (or NAME "") is an empty value: for
+            # proxy_set_header that removes the header
+            my array @nv = ::name_value($v);
+            if (length($nv[0]) == 0) { push(@{$errors}, $at . "cgi_param needs a name"); next; }
+            push(@{$loc->{"cgi_params"}}, [$nv[0], $nv[1]]);
+        } elsif ($k eq "cgi_extensions") {
+            my array @ce = ();
+            foreach my str $x (::words($v)) { push(@ce, substr($x, 0, 1) eq "." ? $x : "." . $x); }
+            $loc->{"cgi_extensions"} = \@ce;
+        } elsif ($k eq "cgi_index") {
+            if (index($v, "/") >= 0 || length($v) == 0) { push(@{$errors}, $at . "cgi_index is a file name"); next; }
+            $loc->{"cgi_index"} = $v;
         } elsif ($k eq "fastcgi_param") {
-            my int $sp = index($v, " ");
-            if ($sp <= 0) { push(@{$errors}, $at . "fastcgi_param needs a name and a value"); next; }
-            push(@{$loc->{"fastcgi_params"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
+            # NAME VALUE; a NAME alone (or NAME "") is an empty value: for
+            # proxy_set_header that removes the header
+            my array @nv = ::name_value($v);
+            if (length($nv[0]) == 0) { push(@{$errors}, $at . "fastcgi_param needs a name"); next; }
+            push(@{$loc->{"fastcgi_params"}}, [$nv[0], $nv[1]]);
         } elsif ($k eq "proxy_cache_valid") {
             my array @w = ::words($v);
             my int $ms = ::duration_ms($w[scalar(@w) - 1]);
@@ -371,13 +401,30 @@ func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, st
         } elsif ($k eq "proxy_ssl_trusted_certificate") {
             if (!core::is_file($v)) { push(@{$errors}, $at . "proxy_ssl_trusted_certificate: cannot read " . $v); }
             $loc->{$k} = $v;
-        } elsif ($k eq "proxy_connect_timeout" || $k eq "proxy_read_timeout" || $k eq "fastcgi_read_timeout" || $k eq "expires" || $k eq "proxy_cache_lock_timeout") {
+        } elsif ($k eq "proxy_connect_timeout" || $k eq "proxy_read_timeout" || $k eq "fastcgi_read_timeout" || $k eq "expires" || $k eq "proxy_cache_lock_timeout" || $k eq "cgi_timeout") {
             my int $ms = ::duration_ms($v);
             if ($ms < 0) { push(@{$errors}, $at . $k . ": bad time " . $v); next; }
             $loc->{$k} = $ms;
+        } elsif ($k eq "require_client_cert" || $k eq "internal") {
+            $loc->{$k} = (lc($v) eq "on" || $v eq "1" || lc($v) eq "true" || lc($v) eq "yes") ? 1 : 0;
+        } elsif ($k eq "client_cert_subject" || $k eq "client_cert_issuer") {
+            if (::regex_ok($v) == 0) { push(@{$errors}, $at . $k . ": bad regex " . $v); next; }
+            $loc->{$k} = $v;
+        } elsif ($k eq "auth_request") {
+            if (lc($v) ne "off" && substr($v, 0, 1) ne "/") { push(@{$errors}, $at . "auth_request is a URI (/auth) or off"); next; }
+            $loc->{$k} = lc($v) eq "off" ? "" : $v;
+        } elsif ($k eq "auth_request_set") {
+            # auth_request_set = $name VALUE (VALUE: variables of the auth response, $upstream_http_NAME)
+            my array @nv = ::name_value($v);
+            if (substr($nv[0], 0, 1) ne "\$" || length($nv[0]) < 2) { push(@{$errors}, $at . "auth_request_set = \$name value"); next; }
+            if (!exists(%{$loc}, "auth_sets")) { $loc->{"auth_sets"} = []; }
+            push(@{$loc->{"auth_sets"}}, [substr($nv[0], 1, length($nv[0]) - 1), $nv[1]]);
+        } elsif ($k eq "proxy_http_version") {
+            if ($v ne "1.0" && $v ne "1.1") { push(@{$errors}, $at . "proxy_http_version is 1.0 or 1.1"); next; }
+            $loc->{$k} = $v;
         } elsif ($k eq "client_max_body_size") {
             $loc->{$k} = ::size_bytes($v);
-        } elsif ($k eq "autoindex" || $k eq "proxy_websocket" || $k eq "compress" || $k eq "proxy_ssl_verify"
+        } elsif ($k eq "autoindex" || $k eq "proxy_websocket" || $k eq "compress" || $k eq "proxy_ssl_verify" || $k eq "cgi"
                  || $k eq "proxy_cache_lock" || $k eq "proxy_cache_purge") {
             $loc->{$k} = (lc($v) eq "on" || $v eq "1" || lc($v) eq "true" || lc($v) eq "yes") ? 1 : 0;
         } elsif ($k eq "host") {
@@ -393,6 +440,12 @@ func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, st
 # Check the pieces that refer to each other once everything is read.
 func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
     my str $at = $loc->{"where"} . ": ";
+    if ((exists(%{$loc}, "require_client_cert") && $loc->{"require_client_cert"} == 1) || exists(%{$loc}, "client_cert_subject") || exists(%{$loc}, "client_cert_issuer")) {
+        if ($edge->{"verify_client"} == 0) { push(@{$errors}, $at . "client certificate rules need ssl.verify_client = optional (or on)"); }
+    }
+    if (exists(%{$loc}, "auth_sets") && !exists(%{$loc}, "auth_request")) {   # (auth_request = off with inherited sets is fine)
+        push(@{$errors}, $at . "auth_request_set without auth_request");
+    }
     foreach my scalar $lim (@{$loc->{"limits"}}) {
         if (!exists(%{$edge->{"zones"}}, $lim->{"zone"})) {
             push(@{$errors}, $at . "limit_req: no [limit_req_zone " . $lim->{"zone"} . "]");
@@ -410,13 +463,24 @@ func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
     }
     my int $handlers = 0;
     foreach my str $hk ("proxy_pass", "fastcgi_pass", "library", "return_code") { if (exists(%{$loc}, $hk)) { $handlers = $handlers + 1; } }
+    my int $cgi_on = (exists(%{$loc}, "cgi") && $loc->{"cgi"} == 1) ? 1 : 0;
+    if ($cgi_on == 1) {
+        $handlers = $handlers + 1;
+        if (!exists(%{$loc}, "root") && !exists(%{$loc}, "alias")) { push(@{$errors}, $at . "cgi = on needs root or alias (where the scripts are)"); }
+        if (scalar(@{$loc->{"try_files"}}) > 0) { push(@{$errors}, $at . "try_files does not apply to cgi = on"); }
+    } else {
+        foreach my str $ck ("cgi_extensions", "cgi_index", "cgi_timeout") {
+            if (exists(%{$loc}, $ck)) { push(@{$errors}, $at . $ck . " without cgi = on"); }
+        }
+        if (scalar(@{$loc->{"cgi_params"}}) > 0) { push(@{$errors}, $at . "cgi_param without cgi = on"); }
+    }
     if (exists(%{$loc}, "library") && Cannoli::VMApp::is_script("" . $loc->{"library"}) == 0) {
         my str $lp = "" . $loc->{"library"};
         my int $colon = index($lp, ":");
         if ($colon > 0) { $lp = substr($lp, 0, $colon); }
         if (!core::is_file($lp)) { push(@{$errors}, $at . "library: cannot read " . $lp); }
     }
-    if ($handlers > 1) { push(@{$errors}, $at . "proxy_pass, fastcgi_pass, library and return exclude each other"); }
+    if ($handlers > 1) { push(@{$errors}, $at . "proxy_pass, fastcgi_pass, library, cgi and return exclude each other"); }
     if (exists(%{$loc}, "auth_realm") && length("" . $loc->{"auth_realm"}) > 0 && !exists(%{$loc}, "auth_file")) {
         push(@{$errors}, $at . "auth_basic needs auth_basic_user_file");
     }
@@ -443,6 +507,8 @@ func Cannoli_Edge_compile(hash %config) scalar {
     $edge{"caches"} = {};
     $edge{"maps"} = {};
     $edge{"streams"} = [];
+    my str $vcm = lc(Cannoli::Config::get_str(%config, "ssl.verify_client", "off"));
+    $edge{"verify_client"} = ($vcm eq "on" || $vcm eq "optional") && Cannoli::Config::get_bool(%config, "ssl.enabled", 0) == 1 ? 1 : 0;
     my int $used = 0;
     my int $order = 0;
 
@@ -714,12 +780,35 @@ func Cannoli_Edge_check(hash %config, scalar $errors) void {
 
 # Context for one request: the request, the response once there is one,
 # the captures of the last regex, and resolved map/geo values.
+# Percent-encode everything but unreserved characters (for PEM in a header).
+func Cannoli_Edge_url_escape(str $s) str {
+    my scalar $out = "";
+    __C__ {
+        const char *b = ""; size_t bl = 0;
+        if (s && !STRADA_IS_TAGGED_INT(s) && s->type == STRADA_STR && s->value.pv) { b = s->value.pv; bl = STRADA_STR_BYTELEN(s); }
+        char *o = malloc(bl * 3 + 1); size_t k = 0;
+        static const char hx[] = "0123456789ABCDEF";
+        for (size_t i = 0; i < bl; i++) {
+            unsigned char c = (unsigned char)b[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') o[k++] = (char)c;
+            else { o[k++] = '%'; o[k++] = hx[c >> 4]; o[k++] = hx[c & 15]; }
+        }
+        out = strada_new_str_len(o, k);
+        free(o);
+    }
+    return "" . $out;
+}
+
 func Cannoli_Edge_ctx(scalar $edge, scalar $req) scalar {
     my hash %ctx = ();
     $ctx{"edge"} = $edge;
     $ctx{"req"} = $req;
+    # $request_uri is the request as sent, whatever rewrites and internal
+    # redirects do to $uri (nginx; PHP's REQUEST_URI relies on it)
+    if (defined($req) && !exists(%{$req}, "_request_uri")) { $req->{"_request_uri"} = defined($req->{"uri"}) ? ("" . $req->{"uri"}) : ("" . $req->{"path"}); }
     $ctx{"caps"} = [];
     $ctx{"vars"} = {};
+    $ctx{"set"} = {};
     $ctx{"res"} = undef;
     $ctx{"ms"} = 0;
     return \%ctx;
@@ -746,14 +835,17 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
     }
     if ($name eq "host") { my str $h = ::host($req); return length($h) > 0 ? $h : ("" . ($req->{"server_name"} // "")); }
     if ($name eq "uri" || $name eq "document_uri") { return "" . $req->{"path"}; }
-    if ($name eq "request_uri") { return defined($req->{"uri"}) ? ("" . $req->{"uri"}) : ("" . $req->{"path"}); }
+    if ($name eq "request_uri") {
+        if (exists(%{$req}, "_request_uri")) { return "" . $req->{"_request_uri"}; }
+        return defined($req->{"uri"}) ? ("" . $req->{"uri"}) : ("" . $req->{"path"});
+    }
     if ($name eq "args" || $name eq "query_string") { return defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : ""; }
     if ($name eq "is_args") { return (defined($req->{"query_string"}) && length("" . $req->{"query_string"}) > 0) ? "?" : ""; }
     if ($name eq "remote_addr" || $name eq "binary_remote_addr") { return "" . ($req->{"remote_addr"} // ""); }
     if ($name eq "remote_port") { return "" . ($req->{"remote_port"} // ""); }
     if ($name eq "scheme") { return "" . ($req->{"scheme"} // "http"); }
     if ($name eq "https") { return ("" . ($req->{"scheme"} // "")) eq "https" ? "on" : ""; }
-    if ($name eq "request_method") { return "" . $req->{"method"}; }
+    if ($name eq "request_method") { return exists(%{$req}, "_orig_method") ? ("" . $req->{"_orig_method"}) : ("" . $req->{"method"}); }
     if ($name eq "server_protocol") { return "" . ($req->{"http_version"} // "HTTP/1.1"); }
     if ($name eq "request") {
         my str $rq = $req->{"method"} . " " . ::var($ctx, "request_uri") . " " . ::var($ctx, "server_protocol");
@@ -766,6 +858,21 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
         return $ev;
     }
     if ($name eq "request_id") { return "" . ($req->{"request_id"} // ""); }
+    if (length($name) > 11 && substr($name, 0, 11) eq "ssl_client_") {
+        my scalar $ci = exists(%{$req}, "ssl_client") ? $req->{"ssl_client"} : undef;
+        my str $f = substr($name, 11, length($name) - 11);
+        if (!defined($ci)) { return $f eq "verify" ? "NONE" : ""; }
+        if ($f eq "escaped_cert") { return ::url_escape("" . ($ci->{"cert"} // "")); }
+        return exists(%{$ci}, $f) ? ("" . $ci->{$f}) : "";
+    }
+    if (length($name) > 14 && substr($name, 0, 14) eq "upstream_http_") {
+        # a header of the auth_request answer (in auth_request_set), else of the response
+        my scalar $ur = defined($ctx->{"auth_res"}) ? $ctx->{"auth_res"} : $ctx->{"res"};
+        if (!defined($ur)) { return ""; }
+        my str $hn = substr($name, 14, length($name) - 14);
+        $hn =~ s/_/-/g;
+        return Cannoli::Response::get_header(%{$ur}, $hn);
+    }
     if ($name eq "server_name") { return "" . ($ctx->{"server_name"} // ::host($req)); }
     if ($name eq "server_port") { return "" . ($req->{"server_port"} // ""); }
     if ($name eq "content_type") { return "" . ($req->{"content_type"} // ""); }
@@ -1118,7 +1225,7 @@ func Cannoli_Edge_rewrite(scalar $ctx, scalar $loc) str {
         my str $flag = $rw->{"flag"};
         my str $args = defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : "";
         if (index($new, "http://") == 0 || index($new, "https://") == 0 || $flag eq "redirect" || $flag eq "permanent") {
-            if ($keep_args == 1 && length($args) > 0 && index($new, "?") < 0) { $new = $new . "?" . $args; }
+            if ($keep_args == 1 && length($args) > 0) { $new = $new . (index($new, "?") >= 0 ? "&" : "?") . $args; }
             return "redirect:" . ($flag eq "permanent" ? "301" : "302") . ":" . $new;
         }
         if ($keep_args == 1 && length($args) > 0) {
@@ -1219,6 +1326,20 @@ func Cannoli_Edge_serve_static(scalar $ctx, scalar $loc) scalar {
         }
         $path = $found;
     }
+    # a directory with an index file: search the locations again with the
+    # index file's URI (nginx's index), so /index.php goes to the PHP
+    # location instead of being sent as a file
+    if (substr($path, length($path) - 1, 1) eq "/" && core::is_dir($root . $path)) {
+        my str $url_dir = "" . $req->{"path"};
+        if (substr($url_dir, length($url_dir) - 1, 1) ne "/") { $url_dir = $url_dir . "/"; }
+        my str $idx_list = exists(%{$loc}, "index") ? ("" . $loc->{"index"}) : "index.html index.htm";
+        foreach my str $idx (::words($idx_list)) {
+            if (core::is_file($root . $path . $idx)) {
+                ::set_uri($req, $url_dir . $idx);
+                return {"again" => 1};
+            }
+        }
+    }
     my hash %res = Cannoli::Static::handle_request(::static_srv($loc, $root), "" . $req->{"method"}, $path, $req->{"headers"});
     return {"res" => \%res};
 }
@@ -1264,6 +1385,76 @@ func Cannoli_Edge_preload(scalar $edge) int {
 # request goes on to the application (possibly rewritten), or a dispatch
 # result {"res" => ..., "c" => ..., "after" => ...}. $ctx keeps what the
 # response phase (add_header, logging) needs.
+# require_client_cert / client_cert_subject / client_cert_issuer: 1 if the
+# request may go on.
+func Cannoli_Edge_client_cert_ok(scalar $loc, scalar $req) int {
+    my int $need = (exists(%{$loc}, "require_client_cert") && $loc->{"require_client_cert"} == 1) ? 1 : 0;
+    my int $match = (exists(%{$loc}, "client_cert_subject") || exists(%{$loc}, "client_cert_issuer")) ? 1 : 0;
+    if ($need == 0 && $match == 0) { return 1; }
+    my scalar $ci = exists(%{$req}, "ssl_client") ? $req->{"ssl_client"} : undef;
+    if (!defined($ci) || ("" . $ci->{"verify"}) ne "SUCCESS") { return 0; }
+    if (exists(%{$loc}, "client_cert_subject") && scalar(@{re::capture("" . $ci->{"s_dn"}, "" . $loc->{"client_cert_subject"})}) == 0) { return 0; }
+    if (exists(%{$loc}, "client_cert_issuer") && scalar(@{re::capture("" . $ci->{"i_dn"}, "" . $loc->{"client_cert_issuer"})}) == 0) { return 0; }
+    return 1;
+}
+
+# auth_request = URI: a GET subrequest to URI with the request's headers
+# (no body), dispatched like any request (a location with proxy_pass to an
+# auth service, a library, the application's own route). 2xx lets the
+# request go on, setting the auth_request_set variables from the answer;
+# 401 and 403 are passed to the client (with WWW-Authenticate); anything
+# else is a 500. Returns undef (go on) or the response.
+func Cannoli_Edge_auth_request(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
+    my scalar $req = $ctx->{"req"};
+    my str $uri = ::expand($ctx, "" . $loc->{"auth_request"});
+    my hash %sub = %{$req};
+    my hash %h = %{$req->{"headers"}};
+    foreach my str $drop ("content-length", "content-type", "transfer-encoding", "expect") { delete($h{$drop}); }
+    $sub{"headers"} = \%h;
+    # never the client connection: the subrequest's answer is only read here
+    foreach my str $k ("_conn", "_fd", "_client", "_ssl", "_ssl_conn", "_ssl_fd", "_edge_ctx", "body_file", "files", "_conn_buffer") { delete($sub{$k}); }
+    $sub{"_orig_method"} = "" . $req->{"method"};   # $request_method stays the original's, as in nginx
+    $sub{"method"} = "GET";
+    $sub{"body"} = "";
+    my int $q = index($uri, "?");
+    $sub{"path"} = Cannoli::Request::normalize_path($q >= 0 ? substr($uri, 0, $q) : $uri);
+    $sub{"query_string"} = $q >= 0 ? substr($uri, $q + 1, length($uri) - $q - 1) : "";
+    $sub{"params"} = {};
+    $sub{"_subrequest"} = 1;      # $request_uri stays the original request's
+    my hash %ar = ();
+    try {
+        my scalar $d = Cannoli::Server::dispatch($server_ref, \%sub);
+        %ar = %{$d->{"res"}};
+    } catch ($e) {
+        Cannoli::Log::error("auth_request " . $uri . " failed: " . $e);
+        %ar = Cannoli::Response::error_page(500, "Internal Server Error");
+    }
+    my int $st = defined($ar{"status"}) ? ($ar{"status"} + 0) : 500;
+    if (exists(%ar, "sent") && $ar{"sent"} == 1) { $st = 500; }
+    $ctx->{"auth_res"} = \%ar;
+    if (exists(%{$loc}, "auth_sets")) {
+        foreach my scalar $as (@{$loc->{"auth_sets"}}) {
+            my str $val = ::expand($ctx, "" . $as->[1]);
+            $ctx->{"set"}->{$as->[0]} = $val;
+            if (!exists(%{$req}, "_vars")) { $req->{"_vars"} = {}; }
+            $req->{"_vars"}->{$as->[0]} = $val;
+        }
+    }
+    delete($ctx->{"auth_res"});
+    if ($st >= 200 && $st < 300) { return undef; }
+    if ($st == 401 || $st == 403) {
+        my hash %deny = Cannoli::Response::error_page($st, $st == 401 ? "Unauthorized" : "Forbidden");
+        if ($st == 401) {
+            my str $wa = Cannoli::Response::get_header(%ar, "WWW-Authenticate");
+            if (length($wa) > 0) { Cannoli::Response::header(%deny, "WWW-Authenticate", $wa); }
+        }
+        return {"res" => \%deny};
+    }
+    Cannoli::Log::error("auth_request " . $uri . " answered " . $st . " (only 2xx, 401 and 403 are expected)");
+    my hash %r500 = Cannoli::Response::error_page(500, "Internal Server Error");
+    return {"res" => \%r500};
+}
+
 func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $ctx) scalar {
     my int $rounds = 0;
     while (1) {
@@ -1276,10 +1467,19 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
         my scalar $loc = ::select($ctx);
         $ctx->{"loc"} = $loc;
         if (!defined($loc)) { return undef; }
+        # internal = on: only for subrequests and internal redirects
+        if ($rounds == 1 && exists(%{$loc}, "internal") && $loc->{"internal"} == 1 && !exists(%{$req}, "_subrequest")) {
+            my hash %r404 = Cannoli::Response::not_found();
+            return {"res" => \%r404};
+        }
 
         if (::access_ok($loc, "" . ($req->{"remote_addr"} // "")) == 0) {
             my hash %r403 = Cannoli::Response::error_page(403, "Forbidden");
             return {"res" => \%r403};
+        }
+        if (::client_cert_ok($loc, $req) == 0) {
+            my hash %r403c = Cannoli::Response::error_page(403, "Forbidden");
+            return {"res" => \%r403c};
         }
         if (exists(%{$loc}, "auth_realm") && length("" . $loc->{"auth_realm"}) > 0 && exists(%{$loc}, "auth_file")) {
             my str $user = ::auth_user($loc, $req);
@@ -1292,6 +1492,11 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
             }
             $ctx->{"remote_user"} = $user;
             $req->{"remote_user"} = $user;
+        }
+        # auth_request: a subrequest decides (not for subrequests themselves)
+        if (exists(%{$loc}, "auth_request") && length("" . $loc->{"auth_request"}) > 0 && !exists(%{$req}, "_subrequest")) {
+            my scalar $ar = ::auth_request($server_ref, $ctx, $loc);
+            if (defined($ar)) { return $ar; }
         }
         if (exists(%{$loc}, "client_max_body_size") && $loc->{"client_max_body_size"} > 0
             && core::byte_length("" . ($req->{"body"} // "")) > $loc->{"client_max_body_size"}) {
@@ -1344,6 +1549,11 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
                 return {"res" => \%re};
             }
             return Cannoli::Server::dispatch_library($server_ref, $req, $fn, length($loc->{"pattern"}) > 0 && $loc->{"match"} ne "regex" ? $loc->{"pattern"} : "");
+        }
+        if (exists(%{$loc}, "cgi") && $loc->{"cgi"} == 1) {
+            # explicit opt-in only: never inherited by nested locations or from a vhost
+            my scalar $cr = Cannoli::Proxy::cgi($server_ref, $ctx, $loc);
+            if (defined($cr)) { return $cr; }
         }
         if (exists(%{$loc}, "root") || exists(%{$loc}, "alias")) {
             my scalar $sr = ::serve_static($ctx, $loc);

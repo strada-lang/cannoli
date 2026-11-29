@@ -3,6 +3,8 @@
 A preforking web server and framework for [Strada](https://github.com/strada-lang/strada).
 
 **Repository:** https://github.com/strada-lang/cannoli
+**Documentation:** https://strada-lang.github.io/docs/cannoli/ (guides and examples) and
+[docs/configuration.md](docs/configuration.md) (the configuration reference)
 
 ## Features
 
@@ -116,6 +118,12 @@ PHP-FPM and the like, caching, TCP stream proxying, HTTP/2, HTTP/3 and per-site 
 certificates. Nothing of it runs unless a section asks for it; a request
 that no location claims goes to the application as before.
 
+**[docs/configuration.md](docs/configuration.md)** is the full reference:
+every section and key with its default, how a request is dispatched
+(vhost selection, the location search with worked examples, the order of
+the checks inside a location, where the application takes over), the
+variables, what a reload changes, and complete example configurations.
+
 ```ini
 [server]
 http2 = on                       # HTTP/2 on the TLS port (ALPN); http2_cleartext = on for h2c
@@ -196,6 +204,8 @@ proxy_pass = 10.0.0.5:5432
 |---|---|
 | `allow`, `deny` | Address / network rules, in order, first match wins |
 | `auth_basic`, `auth_basic_user_file` | HTTP basic authentication against an htpasswd file |
+| `auth_request = /URI`, `auth_request_set = $var VALUE`, `internal = on` | An auth service decides each request (SSO/OAuth proxies, JWT or API-key checks), as nginx's `auth_request`; variables from its answer go to the backend ([details](docs/configuration.md#423-auth_request-an-auth-service-decides)) |
+| `require_client_cert = on`, `client_cert_subject`, `client_cert_issuer` | TLS client certificates (with `ssl.verify_client`): only verified ones, optionally by subject / issuer ([details](docs/configuration.md#422-client-certificates-mutual-tls)) |
 | `limit_req = zone=Z burst=N [nodelay]`, `limit_req_status` | Leaky-bucket rate limit shared by all workers; over the burst: 503 (or the status set). Loop workers delay requests within the burst; classic workers pass them at once |
 | `rewrite = REGEX REPLACEMENT [last\|break\|redirect\|permanent]` | Rewrite the URI; `last` searches the locations again |
 | `return = CODE [TEXT or URL]` | Answer directly |
@@ -206,12 +216,13 @@ proxy_pass = 10.0.0.5:5432
 | `library = app.so[:options]` or `app.strada` | A handler library for this location, behind its access rules |
 | `proxy_pass = http://UPSTREAM[/uri]`, `http://host:port`, `https://...`, `unix:/path` | Reverse proxy: request body passed on, response streamed back (large or unknown-length bodies are streamed, smaller ones buffered), WebSocket upgrades tunnelled |
 | `proxy_ssl_verify = on`, `proxy_ssl_name`, `proxy_ssl_trusted_certificate` | For `https://` upstreams: verify the certificate (off by default, as in nginx) against the system CAs or the given file, for the upstream's name or `proxy_ssl_name`. The TLS handshake does not block a loop worker |
-| `proxy_set_header`, `proxy_hide_header`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_next_upstream_tries`, `proxy_websocket` | Proxy options. `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host` are set unless overridden; an empty value removes a header |
+| `proxy_set_header`, `proxy_hide_header`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_next_upstream_tries`, `proxy_websocket`, `proxy_http_version` | Proxy options. `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host` are set unless overridden; an empty value removes a header |
 | `proxy_cache = ZONE`, `proxy_cache_valid = [CODES] TIME`, `proxy_cache_key` | Cache GET responses in files. Not stored: responses with `Set-Cookie`, `private`, `no-store`, `no-cache`, or a `Vary` other than `Accept-Encoding`; requests with `Authorization` bypass it. `Cache-Control: max-age` from the upstream wins over `proxy_cache_valid` |
 | `proxy_cache_lock = on`, `proxy_cache_lock_timeout` | One request fetches a missing entry; the others wait for it (up to the timeout, 5 s by default) |
 | `proxy_cache_use_stale = error timeout updating http_500 http_502 http_503 http_504` | Serve an expired entry when the upstream fails, or (`updating`) while another request refreshes it |
-| `proxy_cache_purge = on` | `PURGE /url` removes that URL's entry (every variant); restrict it with `allow`/`deny` |
+| `proxy_cache_purge = on` | `PURGE /url` removes that URL's entry (every variant); put it on a host or location only trusted addresses reach, with the same `proxy_cache_key` as the public one |
 | `fastcgi_pass = unix:/path` or `host:port` or `UPSTREAM`, `fastcgi_param`, `fastcgi_index`, `fastcgi_read_timeout` | FastCGI client (PHP-FPM): the usual CGI parameters are sent, `SCRIPT_FILENAME` from `root`; responses over 1 MB are streamed |
+| `cgi = on`, `cgi_extensions`, `cgi_index`, `cgi_timeout`, `cgi_param` | Run CGI scripts from `root`/`alias`. Explicit per location, never inherited; refuses symlinks out of the root, hidden paths, non-executable or world-writable files, and running as root ([details](docs/configuration.md#421-cgi-scripts)) |
 
 Variables work in values: `$host`, `$uri`, `$request_uri`, `$args`,
 `$arg_NAME`, `$http_NAME`, `$cookie_NAME`, `$remote_addr`, `$remote_user`,
@@ -672,6 +683,9 @@ func handle_api(hash %req) hash {
 
 ## Configuration File
 
+The essentials are below; [docs/configuration.md](docs/configuration.md)
+lists every key, its default and whether a reload applies it.
+
 ```ini
 [server]
 host = 0.0.0.0
@@ -702,12 +716,19 @@ tick_interval = 30   # seconds between cannoli_tick() calls (0: no ticker)
 tick_max = 1000      # ticks before the ticker is recycled
 tickers = 1          # how many ticker processes
 http = true          # false: no listener or request workers, tickers only
+loop_workers = false # true: event-loop workers (many connections per process)
+http2 = false        # HTTP/2 on the TLS port (needs nghttp2)
+http3 = false        # HTTP/3 over UDP on the TLS port (needs a build with HTTP/3)
+health_path = /healthz             # answered before anything else
+rate_limit = 0                     # requests per rate_limit_window per client (0: off)
+max_connections_per_ip = 0         # concurrent connections per client (0: no limit)
 
 [ssl]
 enabled = true
 port = 443
 cert = /path/to/cert.pem
 key = /path/to/key.pem
+min_version = 1.2    # or 1.3
 
 [fastcgi]
 enabled = false
