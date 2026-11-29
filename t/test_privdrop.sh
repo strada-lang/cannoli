@@ -41,4 +41,21 @@ sleep 0.3
 [ -s "$S/access.log" ] && pass "access log still writable after the drop" || fail "access log empty"
 [ "$(stat -c %U "$S/access.log")" = "$USER_NAME" ] && pass "log files handed to $USER_NAME" || fail "log owner $(stat -c %U "$S/access.log")"
 kill -TERM $MPID; wait $MPID 2>/dev/null; MPID=""
+
+# HTTP/3 with a key only root can read: loaded before the drop
+H3PY="${H3PY:-python3}"
+if nm "$BIN" 2>/dev/null | grep -q ngtcp2_conn_server_new && "$H3PY" -I -c "import aioquic" 2>/dev/null; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$S/k.pem" -out "$S/c.pem" -days 1 -subj /CN=localhost >/dev/null 2>&1
+  chmod 600 "$S/k.pem"
+  printf '[server]\nhost = 127.0.0.1\nport = %s\nworkers = 1\nuser = %s\nhttp3 = on\n[ssl]\nenabled = 1\nport = %s\ncert = %s/c.pem\nkey = %s/k.pem\n' \
+    $PORT "$USER_NAME" $((PORT+1)) "$S" "$S" > "$S/h3.conf"
+  "$BIN" --config "$S/h3.conf" --demo > "$S/h3.log" 2>&1 &
+  MPID=$!
+  for _ in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:$PORT/hello && break; sleep 0.1; done
+  sleep 0.5
+  R=$("$H3PY" -I "$ROOT/t/h3client.py" 127.0.0.1 $((PORT+1)) /hello 2>&1 | head -1)
+  [ "$(echo "$R" | cut -d' ' -f2)" = 200 ] && pass "HTTP/3 with a root-only key after the drop" || fail "h3 after drop: $R / $(tail -3 "$S/h3.log")"
+  ! grep -q "exited, respawning" "$S/h3.log" && pass "the QUIC process did not crash-loop" || fail "QUIC respawns: $(grep -c 'exited, respawning' "$S/h3.log")"
+  kill -TERM $MPID; wait $MPID 2>/dev/null; MPID=""
+fi
 [ $FAILS -eq 0 ] && echo "All privilege-drop tests passed!" || { echo "$FAILS failure(s)"; exit 1; }

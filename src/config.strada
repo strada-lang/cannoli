@@ -335,7 +335,7 @@ func Cannoli_Config_validate(hash %config) scalar {
         push(@{$errors}, "ssl.min_version must be 1.2 or 1.3");
     }
 
-    foreach my str $key ("server.http", "server.keep_alive", "server.loop_workers", "server.request_id", "server.tokens", "app.library_prefixes", "server.body_in_memory", "server.sendfile", "server.aio", "server.http2", "server.http2_cleartext", "ssl.enabled", "ssl.only", "fastcgi.enabled", "cgi.enabled", "admin.enabled", "static.listing") {
+    foreach my str $key ("server.http", "server.keep_alive", "server.loop_workers", "server.request_id", "server.tokens", "app.library_prefixes", "server.body_in_memory", "server.sendfile", "server.aio", "server.http2", "server.http2_cleartext", "server.http3", "ssl.enabled", "ssl.only", "fastcgi.enabled", "cgi.enabled", "admin.enabled", "static.listing") {
         ::validate_bool(%config, $errors, $key);
     }
 
@@ -438,6 +438,8 @@ func Cannoli_Config_merge_args(hash %config, int $argc, array @argv) hash {
             $config{"cgi.enabled"} = "1";
         } elsif ($arg eq "--http2") {
             $config{"server.http2"} = "1";
+        } elsif ($arg eq "--http3") {
+            $config{"server.http3"} = "1";
         } elsif ($arg eq "--fastcgi") {
             $config{"fastcgi.enabled"} = "1";
         } elsif ($arg eq "--socket") {

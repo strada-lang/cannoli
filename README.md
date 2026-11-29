@@ -28,15 +28,35 @@ A preforking web server and framework for [Strada](https://github.com/strada-lan
 
 - [Strada](https://github.com/strada-lang/strada) installed (`strada` command in PATH)
 - GCC
-- zlib development headers (`zlib1g-dev` on Debian/Ubuntu)
+- zlib, OpenSSL and libffi development headers (`zlib1g-dev libssl-dev libffi-dev` on Debian/Ubuntu)
+
+Optional, each built in when found and left out (with a warning if the
+configuration asks for it) when not:
+
+| Feature | Needs (Debian/Ubuntu) |
+|---------|-----------------------|
+| HTTP/2 | `libnghttp2-dev` |
+| HTTP/3 (QUIC) | `libgnutls28-dev`, `g++`, `pkg-config`; ngtcp2/nghttp3 are built by `./configure --with-http3=bundled` |
+| brotli compression | `libbrotli-dev` (gzip otherwise) |
+| bcrypt / SHA-crypt htpasswd entries | `libcrypt-dev` (`$apr1$` and `{SHA}` work without it) |
 
 ## Building
 
 ```bash
 git clone https://github.com/strada-lang/cannoli.git
 cd cannoli
+./configure        # optional: reports what it found, writes config.mk
 make
 ```
+
+`./configure --help` lists the switches: `--without-http3`,
+`--without-nghttp2`, `--without-brotli`, `--without-crypt` leave a feature
+out even when it is installed; `--with-…` makes a missing one an error
+(`--with-nghttp2=DIR` / `--with-http3=DIR` for copies outside the system
+paths; `--with-http3=bundled` builds pinned ngtcp2/nghttp3 into
+`build/quic`); `--prefix=DIR` for `make install`; `--debug` for fast
+unoptimized builds. Without `./configure`, `make` detects the same
+libraries itself; `make distclean` forgets configure's results.
 
 ## Running
 
@@ -92,13 +112,14 @@ parameters such as `REMOTE_ADDR` and `HTTPS` are trusted as sent.
 The configuration file can do much of what nginx's does: virtual hosts,
 locations, access rules, authentication, rate limits, rewrites, static
 roots, reverse proxying with load balancing and health checks, FastCGI to
-PHP-FPM and the like, caching, TCP stream proxying, HTTP/2 and per-site TLS
+PHP-FPM and the like, caching, TCP stream proxying, HTTP/2, HTTP/3 and per-site TLS
 certificates. Nothing of it runs unless a section asks for it; a request
 that no location claims goes to the application as before.
 
 ```ini
 [server]
 http2 = on                       # HTTP/2 on the TLS port (ALPN); http2_cleartext = on for h2c
+http3 = on                       # HTTP/3 (QUIC) on the TLS port, over UDP; http3_workers = 2
 [log]
 format = '$remote_addr "$request" $status $body_bytes_sent $request_time up=$upstream_addr'
 
@@ -150,6 +171,11 @@ inactive = 1h
 root = /srv/php
 fastcgi_pass = unix:/run/php/php-fpm.sock
 fastcgi_param = APP_ENV production
+
+[location /api/ > /api/admin/]   # nested: searched inside /api/, inherits its rules
+auth_basic = Admin
+auth_basic_user_file = /etc/cannoli/htpasswd
+[location /api/ > ~ \.json$]     # a nested regex, tried before the top-level ones
 
 [location /old/]
 rewrite = ^/old/(.*)$ /new/$1 permanent
@@ -216,14 +242,56 @@ zones and upstreams), and SIGHUP reloads it; a configuration that does not
 pass is refused and the running one kept. Stream listeners are bound at
 startup and not changed by a reload.
 
+**Nested locations** (nginx's `location` inside a `location`): a section
+names the locations it is in, outermost first, separated by ` > `:
+`[location /api/ > /api/admin/]`, `[location /api/ > /api/admin/ > = /api/admin/ping]`,
+`[location /static/ > ~ \.css$]`. The outer one must come first in the
+file (`^~` may be left out when naming it). The search follows nginx: in
+the location that matched, its nested locations are searched the same way
+(a longer nested prefix; a nested regex, which goes before the outer
+level's regexes); `^~` and `=` keep their meaning at each level. A nested
+location inherits the outer one's access rules, auth, limits,
+`add_header`, `root` and `index` (set them again, or `auth_basic = off`, to
+change them) and goes into the same vhosts (`host =` belongs on the
+outermost one). As in nginx, a regex nested in `/api/` also covers
+`/api/admin/x.json`, ahead of `/api/admin/`'s own settings. A nested prefix
+must lie inside the outer one, and nothing nests in an exact (`=`)
+location; both are configuration errors.
+
 **HTTP/2** (`http2 = on`): needs nghttp2 at build time (`libnghttp2-dev`;
 `make NGHTTP2_PREFIX=DIR` for a copy elsewhere). Requests are dispatched
 like HTTP/1.1 ones, one stream at a time per connection; WebSockets fall
 back to HTTP/1.1 and a handler's chunked stream is sent as one response.
-nghttp2 handles the protocol's abuse cases (rapid reset, floods). HTTP/3
-is not supported.
+nghttp2 handles the protocol's abuse cases (rapid reset, floods).
 
-**Not like nginx:** no HTTP/3 or QUIC, `limit_req` delays only in loop
+**HTTP/3** (`http3 = on`, or `--http3`; needs `[ssl]`): QUIC on the TLS
+port over UDP, with the same certificate. Build the libraries once with
+`./configure --with-http3=bundled` or `make quic-deps` (pinned, checksummed static builds of ngtcp2 and nghttp3
+into `build/quic`; needs `libgnutls28-dev`, a C++ compiler and pkg-config),
+then `make`; `QUIC_PREFIX=DIR` uses a copy elsewhere. QUIC runs in
+processes of their own ("cannoli [quic]", `http3_workers`, default 1), each
+with a UDP socket bound before the privilege drop (SO_REUSEPORT keeps a
+client on one). A request becomes the same request hash as an HTTP/1.1
+one and is dispatched in a green task, so the pipeline, libraries and
+router all apply; streamed responses are collected and WebSockets stay on
+HTTP/1.1, as with HTTP/2. HTTPS responses carry `Alt-Svc: h3=":PORT"`,
+which is how browsers find it (set `[headers]` `Alt-Svc` to override).
+Certificates (the listener's and every `[vhost]`'s, picked by SNI) are
+loaded by the master before the privilege drop and again on SIGHUP. A
+reload starts a fresh generation of QUIC processes; the old one sends
+GOAWAY, finishes the requests in flight (up to `shutdown_timeout`) and
+passes datagrams for connections it does not have to the new one.
+Enabling HTTP/3 or changing `http3_workers` needs a restart. A QUIC
+process is an event loop, like a loop worker: a handler that blocks the
+process (rather than parking) holds up its other connections, and
+`handler_timeout` watches its heartbeat. Not done: Retry tokens (address
+validation), 0-RTT, migrating a connection between QUIC processes,
+OCSP stapling and `max_connections_per_ip` over QUIC. Proxied and FastCGI
+responses are buffered whole before they go out over HTTP/3 (over HTTP/1.1
+large ones stream). Static files are memory-mapped while they are sent: do
+not truncate a file that is being served.
+
+**Not like nginx:** `limit_req` delays only in loop
 workers, the cache does not answer conditional requests itself (they go to
 the upstream), and there is no scripting language in the configuration
 (use a `library`). Each loop-worker connection costs about 64 KB of memory (a
@@ -783,7 +851,8 @@ Command-line options override the config file regardless of their order.
   `fullchain.pem`) is served; `ssl.min_version` (1.2 default, or 1.3),
   `ssl.ciphers` (TLS 1.2; default: ECDHE with AES-GCM / ChaCha20 only),
   `ssl.ciphersuites` (TLS 1.3), server cipher preference, no renegotiation,
-  ALPN `http/1.1`. For HTTP/2 or HTTP/3, put nginx/Caddy in front.
+  ALPN `http/1.1` (plus `h2` with `server.http2`); `server.http3` adds
+QUIC on the same port over UDP (open it in the firewall).
 - **Robustness testing**: `t/test_fuzz.strada` (parser fuzzing; seed and
   size via `CANNOLI_FUZZ_SEED` / `CANNOLI_FUZZ_ITERS`), `t/test_fuzz_http.sh`
   (malformed requests against live servers; `tools/fuzz_http.py`), and

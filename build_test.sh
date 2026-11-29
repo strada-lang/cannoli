@@ -35,6 +35,7 @@ cat "$CANNOLI_DIR/src/config.strada" \
     "$CANNOLI_DIR/src/edge.strada" \
     "$CANNOLI_DIR/src/proxy.strada" \
     "$CANNOLI_DIR/src/http2.strada" \
+    "$CANNOLI_DIR/src/http3.strada" \
     "$CANNOLI_DIR/src/vmapp.strada" \
     "$CANNOLI_DIR/src/server.strada" \
     "$CANNOLI_DIR/src/fastcgi.strada" \

@@ -18,7 +18,9 @@ jobs:
           sudo apt-get update
           # libreadline-dev: Strada's strada-jit tool does not compile without it
           # libbrotli-dev, libnghttp2-dev: optional (brotli, HTTP/2); built in when present
+          # libgnutls28-dev, pkg-config: HTTP/3 (make quic-deps); python3-venv: the aioquic test client
           sudo apt-get install -y build-essential zlib1g-dev libssl-dev libperl-dev libreadline-dev libbrotli-dev libnghttp2-dev \
+            libgnutls28-dev pkg-config python3-venv libffi-dev libcrypt-dev \
             curl netcat-openbsd python3 openssl apache2-utils xxd
 
       - name: Build and install Strada
@@ -40,8 +42,17 @@ jobs:
           step make make               # not -j: the Strada Makefile is not parallel-safe
           step install sudo make install
 
+      - name: Configure (every optional feature required, HTTP/3 libraries built)
+        run: ./configure --with-http3=bundled --with-nghttp2 --with-brotli --with-crypt || { cat config.log; exit 1; }
+
       - name: Build Cannoli
         run: make
+
+      - name: Install the HTTP/3 test client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/h3"
+          "$RUNNER_TEMP/h3/bin/pip" install -q aioquic
+          echo "H3PY=$RUNNER_TEMP/h3/bin/python" >> "$GITHUB_ENV"
 
       - name: Build the Perl library
         run: make -C lib/perl PERL=/usr/bin/perl

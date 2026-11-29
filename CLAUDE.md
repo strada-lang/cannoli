@@ -281,7 +281,11 @@ worker closes after the response while `others_waiting()`.
 **nginx-style pipeline** (`src/edge.strada`, `src/proxy.strada`,
 `src/http2.strada`). `Config::parse_file` keeps sections with an argument
 (`[location /x]`, `[upstream a]`, `[vhost h]`, ...) as ordered blocks in
-`$config{"_blocks"}` (repeated keys kept). `Edge::compile` turns them into
+`$config{"_blocks"}` (repeated keys kept). Nested locations:
+`[location OUTER > INNER]` attaches INNER to OUTER's `children` (lookup
+by spec, `^~` ignored); `Edge::nest` gives each placed location its own
+inheriting copy of the tree; `find_in` is nginx's search (nested prefix /
+regex before the outer level's regexes); `all_locations` walks the tree. `Edge::compile` turns them into
 `$server->{"edge"}` (also on SIGHUP; `Edge::check` runs from
 `Config::validate`). `Server::dispatch` calls `Edge::handle` after the
 admin endpoint: vhost + location selection, allow/deny, auth, limit_req,
@@ -295,12 +299,31 @@ nghttp2 (`CANNOLI_HAVE_NGHTTP2`), ALPN in `tls.strada`, h2c preface in
 `read_request`; streams become HTTP/1.1 request text for
 `Request::parse`. TLS: `TLS::tls_extras` (SNI contexts, OCSP from DER
 files); upstream TLS via `ssl::attach_fd` + `handshake_step` (non-blocking,
-`TLS::trust_file` for a CA file). Cache files are `<sha256(key)>.<variant>`
+`TLS::trust_file` for a CA file).
+HTTP/3 (`src/http3.strada`, `CANNOLI_HAVE_HTTP3`): ngtcp2 + nghttp3 over
+GnuTLS (static, `make quic-deps` -> `build/quic`, `tools/build_quic.sh`),
+separate from the OpenSSL TCP TLS. `server.http3` binds one SO_REUSEPORT
+UDP socket per "cannoli [quic]" process (`bind_quic` / `spawn_quic`,
+respawned by index); `Http3::serve` is an Async loop that feeds datagrams
+(`read`), spawns a task per finished request (`next` -> HTTP/1.1 text ->
+`Request::parse`, `_h2`/`_h3` set) and runs timers (`tick`). Alt-Svc is
+added to `extra_headers`. Credentials (`quic_credentials`: listener +
+vhost pairs, SNI) load in the master (privilege drop) and on SIGHUP. A
+reload drains the old generation (GOAWAY, in-flight streams finish) and
+the two pass unknown datagrams over a per-slot unix socketpair
+(`relay_pair`, alternate ends per generation). `$_g_worker_busy = 1` in
+the child so SIGTERM drains instead of exiting. Drain is two-step: a
+shutdown notice (not to connections with no request yet), the final
+GOAWAY a second later, then idle connections close; a fresh connection
+whose first packet fails with ERR_RETRY (a split ClientHello) is relayed.
+`CANNOLI_H3_DEBUG=1` traces relays, new connections and closes to stderr. No 0-RTT (tickets must not carry early_data
+other than 0xffffffff: Chrome rejects it). Test: `t/test_http3.sh` (aioquic
+client `t/h3client.py`, H3PY=python; headless Chrome when installed). Cache files are `<sha256(key)>.<variant>`
 (purge removes every variant), `.lock` files for `proxy_cache_lock`, an
 expired entry kept in `$ctx->{"stale"}` for `proxy_cache_use_stale`.
 UDP `[stream]`: `Proxy::udp_serve` (a session per client address). TCP
 tunnels half-close (`shutdown_write`). `server.aio`: `Server::aio_chunk`
-(pread on a detached pthread, the task parks on a pipe). Optional libs: `tools/have_lib.sh` / `have_header.sh` in the
+(pread on a detached pthread, the task parks on a pipe). Optional libs: `./configure` (writes `config.mk`, `CANNOLI_CONFIGURED`; auto / `--with-X` required / `--without-X`), else `tools/have_lib.sh` / `have_header.sh` in the
 Makefile (crypt, brotlienc, nghttp2). Tests: `t/test_edge.sh`,
 `t/test_edge_tls.sh`, `t/test_http2.sh`.
 
@@ -764,7 +787,9 @@ func handle_page(scalar $c) hash {
 ## Building and Running
 
 ```bash
-# Build
+# Build (./configure is optional: it writes config.mk with the optional
+# libraries found; --without-http3 etc. to leave one out, --with-X to require it)
+./configure
 make
 
 # Run standalone
@@ -817,6 +842,8 @@ Test files:
 - `test_hardening.strada` - Framing/strictness, chunked decoding, cookies, templates, middleware, ranges
 - `test_review.strada` / `test_review.sh` - path normalisation, config comments, session merging, template reload, log rotation, shared rate counter / library return values, stuck-worker watchdog, streaming to a stalled client, keep-alive fairness, rejected-request logging
 - `test_cgi.sh` - CGI mode by hand and under a real CGI host
+- `test_nested_locations.sh` - `[location A > B]` search order, inheritance, config errors
+- `test_http2.sh` / `test_http3.sh` - HTTP/2 (nghttp2) and HTTP/3 (QUIC; needs aioquic, Chrome optional)
 - `test_vm.sh` - interpreted applications (`--library app.strada`): requests, reload, errors, loop workers, memory
 - `test_perl.sh` - the Perl library (skipped until `cd lib/perl && make`)
 - `test_hardening.sh` / `test_hardening_loop.sh` - Live timeouts, smuggling inputs, 100-continue, pid file (classic / loop workers)

@@ -38,10 +38,16 @@ package Cannoli::Edge;
 #   [geo $name]                  10.0.0.0/8 = internal ; default = external
 #   [stream NAME]                TCP proxy (src/proxy.strada)
 #
+#   [location /a/ > /a/b/]       nested locations (nginx's location inside a
+#   [location /a/ > ~ \.php$]    location); deeper: [location A > B > C]
+#
 # Location matching follows nginx: an exact "= /x" match wins; otherwise the
 # longest prefix, unless it is marked "^~"; otherwise the first regex that
-# matches (in file order); otherwise that longest prefix. A request that no
-# location claims goes to the application as before.
+# matches (in file order); otherwise that longest prefix. Locations nested
+# in the matched one are searched the same way, before the outer level's
+# regexes. A nested location inherits access rules, auth, limits, headers,
+# root and index from the one it is in. A request that no location claims
+# goes to the application as before.
 
 __C__ {
 #include <arpa/inet.h>
@@ -279,6 +285,7 @@ func Cannoli_Edge_new_loc() scalar {
     $l{"cache_valid"} = [];
     $l{"try_files"} = [];
     $l{"set"} = {};
+    $l{"children"} = [];        # nested locations ([location OUTER > INNER])
     return \%l;
 }
 
@@ -523,6 +530,7 @@ func Cannoli_Edge_compile(hash %config) scalar {
         }
     }
 
+    my hash %by_spec = ();      # "OUTER > INNER" (normalised) -> the locations declared so
     foreach my scalar $b (@{$blocks}) {
         if ($b->{"kind"} ne "location") { next; }
         $used = 1;
@@ -531,7 +539,17 @@ func Cannoli_Edge_compile(hash %config) scalar {
         $loc->{"where"} = $where;
         $loc->{"order"} = $order;
         $order = $order + 1;
-        my array @a = ::words($b->{"arg"});
+        # [location OUTER > INNER]: INNER is nested in the location OUTER
+        # (declared above it); deeper levels chain: [location A > B > C]
+        my array @chain = ();
+        my array @key_parts = ();   # "^~ /x" and "/x" name the same prefix
+        foreach my str $part (split(" > ", "" . $b->{"arg"})) {
+            my array @pw = ::words($part);
+            push(@chain, join(" ", @pw));
+            if (scalar(@pw) == 2 && $pw[0] eq "^~") { push(@key_parts, $pw[1]); } else { push(@key_parts, join(" ", @pw)); }
+        }
+        my str $spec_key = join(" > ", @key_parts);
+        my array @a = ::words($chain[scalar(@chain) - 1]);
         if (scalar(@a) == 1) {
             $loc->{"match"} = "prefix";
             $loc->{"pattern"} = $a[0];
@@ -548,6 +566,54 @@ func Cannoli_Edge_compile(hash %config) scalar {
             push(@{$errors}, $where . ": a location path must start with /");
         }
         ::read_directives($loc, $b, $errors, $file);
+        if (scalar(@chain) > 1) {
+            my array @outer_parts = ();
+            my int $ci = 0;
+            while ($ci < scalar(@chain) - 1) { push(@outer_parts, $key_parts[$ci]); $ci = $ci + 1; }
+            my str $outer_key = join(" > ", @outer_parts);
+            if (!exists(%by_spec, $outer_key)) {
+                push(@{$errors}, $where . ": no [location " . $outer_key . "] above this one to nest in");
+                next;
+            }
+            my scalar $outer = undef;
+            my array @cands = @{$by_spec{$outer_key}};
+            if (scalar(@cands) == 1) {
+                $outer = $cands[0];
+                my str $oh = exists(%{$outer}, "host") ? ("" . $outer->{"host"}) : "";
+                if (exists(%{$loc}, "host") && ("" . $loc->{"host"}) ne $oh) {
+                    push(@{$errors}, $where . ": a nested location goes where the one it is in goes (host = belongs on [location " . $outer_key . "])");
+                    next;
+                }
+            } else {
+                # several [location OUTER] for different hosts: host = picks one
+                my str $want = exists(%{$loc}, "host") ? ("" . $loc->{"host"}) : "";
+                foreach my scalar $cand (@cands) {
+                    my str $ch = exists(%{$cand}, "host") ? ("" . $cand->{"host"}) : "";
+                    if ($ch eq $want) { $outer = $cand; }
+                }
+                if (!defined($outer)) {
+                    push(@{$errors}, $where . ": [location " . $outer_key . "] is declared more than once; host = says which one this nests in");
+                    next;
+                }
+            }
+            if ($outer->{"match"} eq "exact") {
+                push(@{$errors}, $where . ": a location cannot be nested in an exact (=) location");
+                next;
+            }
+            if (($outer->{"match"} eq "prefix" || $outer->{"match"} eq "prefix_stop") && $loc->{"match"} ne "regex") {
+                my str $op = $outer->{"pattern"};
+                if (length($loc->{"pattern"}) < length($op) || substr($loc->{"pattern"}, 0, length($op)) ne $op) {
+                    push(@{$errors}, $where . ": " . $loc->{"pattern"} . " is outside the location " . $op . " it is nested in");
+                    next;
+                }
+            }
+            push(@{$outer->{"children"}}, $loc);
+            if (!exists(%by_spec, $spec_key)) { $by_spec{$spec_key} = []; }
+            push(@{$by_spec{$spec_key}}, $loc);
+            next;
+        }
+        if (!exists(%by_spec, $spec_key)) { $by_spec{$spec_key} = []; }
+        push(@{$by_spec{$spec_key}}, $loc);
         if (exists(%{$loc}, "host")) {
             my array @hosts = ::words("" . $loc->{"host"});
             foreach my str $hn (@hosts) {
@@ -581,9 +647,10 @@ func Cannoli_Edge_compile(hash %config) scalar {
         $vl->{"order"} = $order;
         $order = $order + 1;
         push(@{$vh->{"locations"}}, $vl);
-        foreach my scalar $l (@{$vh->{"locations"}}) { ::check_loc(\%edge, $l, $errors); }
+        foreach my scalar $l (@{$vh->{"locations"}}) { ::nest($l); }
     }
-    foreach my scalar $l (@{$edge{"locations"}}) { ::check_loc(\%edge, $l, $errors); }
+    foreach my scalar $l (@{$edge{"locations"}}) { ::nest($l); }
+    foreach my scalar $l (::all_locations(\%edge)) { ::check_loc(\%edge, $l, $errors); }
 
     my hash %result = ();
     $result{"errors"} = $errors;
@@ -594,6 +661,33 @@ func Cannoli_Edge_compile(hash %config) scalar {
 func Cannoli_Edge_clone_loc(scalar $loc) scalar {
     my hash %c = %{$loc};
     return \%c;
+}
+
+# Give each placed location its own copy of its nested ones, which inherit
+# from it (after it has inherited from its vhost): a location placed in two
+# vhosts gets two trees.
+func Cannoli_Edge_nest(scalar $loc) void {
+    my array @kids = ();
+    foreach my scalar $c (@{$loc->{"children"}}) {
+        my scalar $copy = ::clone_loc($c);
+        ::inherit($copy, $loc);
+        ::nest($copy);
+        push(@kids, $copy);
+    }
+    $loc->{"children"} = \@kids;
+}
+
+# Every location, nested ones included (global ones and every vhost's).
+func Cannoli_Edge_all_locations(scalar $edge) array {
+    my array @todo = @{$edge->{"locations"}};
+    foreach my scalar $vh (@{$edge->{"vhosts"}}) { foreach my scalar $l (@{$vh->{"locations"}}) { push(@todo, $l); } }
+    my array @all = ();
+    while (scalar(@todo) > 0) {
+        my scalar $l = shift(@todo);
+        push(@all, $l);
+        if (exists(%{$l}, "children")) { foreach my scalar $c (@{$l->{"children"}}) { push(@todo, $c); } }
+    }
+    return @all;
 }
 
 # A location inherits its vhost's access rules, auth, limits, headers,
@@ -828,13 +922,24 @@ func Cannoli_Edge_pick_vhost(scalar $edge, str $host) scalar {
 }
 
 func Cannoli_Edge_find_location(scalar $ctx, scalar $locs, str $path) scalar {
+    return ::find_in($ctx, $locs, $path)->{"loc"};
+}
+
+# nginx's search over one level: an exact match ends it; otherwise the
+# longest prefix, then the locations nested in it (a longer nested prefix,
+# or a nested regex, which is tried before this level's regexes); "^~"
+# stops there; otherwise this level's regexes in order (and what is nested
+# in the one that matches); otherwise the longest prefix.
+# Returns {"loc" => location or undef, "final" => 1 when no regex of an
+# outer level may override it}.
+func Cannoli_Edge_find_in(scalar $ctx, scalar $locs, str $path) scalar {
     my scalar $best = undef;
     my int $best_len = -1;
     foreach my scalar $l (@{$locs}) {
         my str $m = $l->{"match"};
         my str $p = $l->{"pattern"};
         if ($m eq "exact") {
-            if ($path eq $p) { $ctx->{"caps"} = []; return $l; }
+            if ($path eq $p) { $ctx->{"caps"} = []; return {"loc" => $l, "final" => 1}; }
         } elsif ($m eq "prefix" || $m eq "prefix_stop") {
             my int $pl = length($p);
             if ($pl <= length($path) && substr($path, 0, $pl) eq $p && $pl > $best_len) {
@@ -843,16 +948,25 @@ func Cannoli_Edge_find_location(scalar $ctx, scalar $locs, str $path) scalar {
             }
         }
     }
-    if (defined($best) && $best->{"match"} eq "prefix_stop") { return $best; }
+    if (defined($best) && scalar(@{$best->{"children"}}) > 0) {
+        my scalar $inner = ::find_in($ctx, $best->{"children"}, $path);
+        if ($inner->{"final"} == 1) { return $inner; }
+        if (defined($inner->{"loc"})) { $best = $inner->{"loc"}; }
+    }
+    if (defined($best) && $best->{"match"} eq "prefix_stop") { return {"loc" => $best, "final" => 1}; }
     foreach my scalar $l (@{$locs}) {
         if ($l->{"match"} ne "regex") { next; }
         my scalar $caps = re::capture($path, $l->{"pattern"});
         if (scalar(@{$caps}) > 0) {
             $ctx->{"caps"} = $caps;
-            return $l;
+            if (scalar(@{$l->{"children"}}) > 0) {
+                my scalar $inner = ::find_in($ctx, $l->{"children"}, $path);
+                if (defined($inner->{"loc"})) { return {"loc" => $inner->{"loc"}, "final" => 1}; }
+            }
+            return {"loc" => $l, "final" => 1};
         }
     }
-    return $best;
+    return {"loc" => $best, "final" => 0};
 }
 
 func Cannoli_Edge_select(scalar $ctx) scalar {
@@ -1135,9 +1249,7 @@ func Cannoli_Edge_location_lib(scalar $loc) scalar {
 # Load every location library at startup (in the master, before fork).
 func Cannoli_Edge_preload(scalar $edge) int {
     my int $failed = 0;
-    my array @all = @{$edge->{"locations"}};
-    foreach my scalar $vh (@{$edge->{"vhosts"}}) { foreach my scalar $l (@{$vh->{"locations"}}) { push(@all, $l); } }
-    foreach my scalar $l (@all) {
+    foreach my scalar $l (::all_locations($edge)) {
         if (exists(%{$l}, "library")) {
             if (!defined(::location_lib($l))) {
                 say("  Error: location " . $l->{"where"} . ": could not load " . $l->{"library"});

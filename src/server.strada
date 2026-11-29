@@ -101,7 +101,7 @@ func Cannoli_Server_apply_settings(scalar $server_ref, hash %config) void {
     $server_ref->{"http2"} = Cannoli::Config::get_bool(%config, "server.http2", 0);
     $server_ref->{"http2_cleartext"} = Cannoli::Config::get_bool(%config, "server.http2_cleartext", 0);
     if (($server_ref->{"http2"} == 1 || $server_ref->{"http2_cleartext"} == 1) && Cannoli::Http2::available() == 0) {
-        say("Warning: server.http2 is set, but this build has no HTTP/2 (rebuild with nghttp2)");
+        say("Warning: server.http2 is set, but this build has no HTTP/2 (install libnghttp2-dev, ./configure, make)");
         $server_ref->{"http2"} = 0;
         $server_ref->{"http2_cleartext"} = 0;
     }
@@ -128,6 +128,26 @@ func Cannoli_Server_apply_settings(scalar $server_ref, hash %config) void {
         }
     }
     $server_ref->{"extra_headers"} = \%extra_headers;
+    # HTTP/3: QUIC processes on the TLS port over UDP (sockets are bound at
+    # startup, so turning it on needs a restart); advertised with Alt-Svc.
+    $server_ref->{"http3"} = Cannoli::Config::get_bool(%config, "server.http3", 0);
+    $server_ref->{"http3_workers"} = Cannoli::Config::get_int(%config, "server.http3_workers", 1);
+    if ($server_ref->{"http3_workers"} < 1) { $server_ref->{"http3_workers"} = 1; }
+    if ($server_ref->{"http3"} == 1 && Cannoli::Http3::available() == 0) {
+        say("Warning: server.http3 is set, but this build has no HTTP/3 (./configure --with-http3=bundled, make)");
+        $server_ref->{"http3"} = 0;
+    }
+    if ($server_ref->{"http3"} == 1 && Cannoli::Config::get_bool(%config, "ssl.enabled", 0) == 0) {
+        say("Warning: server.http3 needs [ssl] enabled (QUIC uses its certificate and port); HTTP/3 is off");
+        $server_ref->{"http3"} = 0;
+    }
+    if ($server_ref->{"http3"} == 1 && exists(%{$server_ref}, "quic_fds") && scalar(@{$server_ref->{"quic_fds"}}) > 0) {
+        my int $has_alt = 0;
+        foreach my str $hn (keys(%extra_headers)) { if (lc($hn) eq "alt-svc") { $has_alt = 1; } }
+        if ($has_alt == 0) {
+            $extra_headers{"Alt-Svc"} = "h3=\":" . Cannoli::Config::get_int(%config, "ssl.port", 443) . "\"; ma=86400";
+        }
+    }
 
     # Admission limits (shared across workers via the scoreboard)
     $server_ref->{"max_conns_per_ip"} = Cannoli::Config::get_int(%config, "server.max_connections_per_ip", 0);
@@ -166,6 +186,8 @@ func Cannoli_Server_new(hash %config) scalar {
     $server{"tickers"} = Cannoli::Config::get_int(%config, "server.tickers", 1);
     $server{"ticker_pids"} = [];
     $server{"stream_pids"} = [];
+    $server{"quic_fds"} = [];
+    $server{"quic_pids"} = {};
     $server{"stream_listeners"} = [];
     # http = 0: no listening socket and no request workers, only the
     # tickers (a background-job server)
@@ -3444,6 +3466,90 @@ func Cannoli_Server_is_ticker(scalar $server_ref, int $pid) int {
     return 0;
 }
 
+# HTTP/3: one UDP socket per QUIC process, all on the TLS port
+# (SO_REUSEPORT; the kernel keeps a client's packets on one socket).
+func Cannoli_Server_bind_quic(scalar $server_ref) int {
+    if ($server_ref->{"http3"} != 1) { return 1; }
+    my int $cred = ::quic_credentials($server_ref, $server_ref->{"edge"}, $server_ref->{"ssl_cert"}, $server_ref->{"ssl_key"});
+    if ($cred == 0) { return 0; }
+    $server_ref->{"quic_cred"} = $cred;
+    $server_ref->{"quic_relays"} = [];
+    $server_ref->{"quic_gen"} = [];
+    my int $i = 0;
+    while ($i < $server_ref->{"http3_workers"}) {
+        my int $fd = Cannoli::Http3::bind($server_ref->{"host"}, $server_ref->{"ssl_port"});
+        if ($fd < 0) {
+            say("Error: HTTP/3: cannot listen on udp " . $server_ref->{"host"} . ":" . $server_ref->{"ssl_port"});
+            return 0;
+        }
+        push(@{$server_ref->{"quic_fds"}}, $fd);
+        push(@{$server_ref->{"quic_relays"}}, Cannoli::Http3::relay_pair());
+        push(@{$server_ref->{"quic_gen"}}, 0);
+        $i = $i + 1;
+    }
+    my hash %hdrs = %{$server_ref->{"extra_headers"}};
+    my int $has_alt = 0;
+    foreach my str $hn (keys(%hdrs)) { if (lc($hn) eq "alt-svc") { $has_alt = 1; } }
+    if ($has_alt == 0) { $server_ref->{"extra_headers"}->{"Alt-Svc"} = "h3=\":" . $server_ref->{"ssl_port"} . "\"; ma=86400"; }
+    say("HTTP/3 listening on udp " . $server_ref->{"host"} . ":" . $server_ref->{"ssl_port"} . " (" . $server_ref->{"http3_workers"} . " QUIC process(es))");
+    return 1;
+}
+
+# QUIC's certificates (GnuTLS, apart from the OpenSSL TCP listener's):
+# the listener's pair and every vhost's (picked by SNI). Loaded here, in
+# the master, so a key only root can read still works after the privilege
+# drop; SIGHUP loads them again (reload_quic).
+func Cannoli_Server_quic_credentials(scalar $server_ref, scalar $edge, str $cert, str $key) int {
+    my array @vh = ();
+    if (defined($edge)) {
+        foreach my scalar $v (@{$edge->{"vhosts"}}) {
+            if (exists(%{$v}, "cert") && exists(%{$v}, "key")) { push(@vh, {"cert" => $v->{"cert"}, "key" => $v->{"key"}}); }
+        }
+    }
+    return Cannoli::Http3::credentials($cert, $key, \@vh);
+}
+
+func Cannoli_Server_is_quic(scalar $server_ref, int $pid) int {
+    return exists($server_ref->{"quic_pids"}->{"" . $pid}) ? 1 : 0;
+}
+
+func Cannoli_Server_spawn_quic_all(scalar $server_ref) void {
+    my int $i = 0;
+    while ($i < scalar(@{$server_ref->{"quic_fds"}})) { ::spawn_quic($server_ref, $i); $i = $i + 1; }
+}
+
+func Cannoli_Server_spawn_quic(scalar $server_ref, int $idx) void {
+    my int $fd = $server_ref->{"quic_fds"}->[$idx];
+    # successive generations of a slot use alternate ends of its relay pair
+    my int $gen = $server_ref->{"quic_gen"}->[$idx];
+    my int $relay = $server_ref->{"quic_relays"}->[$idx]->[$gen % 2];
+    my int $cred = $server_ref->{"quic_cred"};
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        core::setproctitle("cannoli [quic]");
+        $_g_worker_busy = 1;    # SIGTERM sets a flag; the loop drains, then exits
+        core::signal("TERM", \&Cannoli_Server_worker_handle_term);
+        core::signal("INT", "IGNORE");
+        core::signal("HUP", "IGNORE");
+        ::init_worker_stats();
+        ::sb_claim();
+        my int $j = 0;
+        foreach my int $other (@{$server_ref->{"quic_fds"}}) {
+            if ($j != $idx) { Cannoli::Proxy::fd_close($other); }
+            $j = $j + 1;
+        }
+        try { Cannoli::Http3::serve($server_ref, $fd, $cred, $relay); }
+        catch ($qe) { Cannoli::Log::error("HTTP/3: " . $qe); }
+        ::worker_exit();
+    } elsif ($pid > 0) {
+        $server_ref->{"quic_pids"}->{"" . $pid} = $idx;
+        $server_ref->{"quic_gen"}->[$idx] = $gen + 1;
+        push(@{$server_ref->{"worker_pids"}}, $pid);
+        $server_ref->{"spawn_times"}->{"" . $pid} = core::mono_ms();
+        say("Spawned QUIC process with PID " . $pid);
+    }
+}
+
 func Cannoli_Server_is_streamer(scalar $server_ref, int $pid) int {
     foreach my int $p (@{$server_ref->{"stream_pids"}}) { if ($p == $pid) { return 1; } }
     return 0;
@@ -3708,7 +3814,7 @@ func Cannoli_Server_reload_config(scalar $server_ref) int {
     }
     if (defined($old)) {
         foreach my str $rk ("server.host", "server.port", "server.backlog", "server.loop_workers", "server.http",
-                            "server.user", "server.group", "server.pid_file", "ssl.enabled", "ssl.only", "ssl.port",
+                            "server.user", "server.group", "server.pid_file", "ssl.enabled", "ssl.only", "ssl.port", "server.http3", "server.http3_workers",
                             "app.library", "fastcgi.enabled", "fastcgi.socket") {
             my str $was = exists(%{$old}, $rk) ? ("" . $old->{$rk}) : "";
             my str $now = exists(%cfg, $rk) ? ("" . $cfg{$rk}) : "";
@@ -3748,6 +3854,16 @@ func Cannoli_Server_reload_config(scalar $server_ref) int {
             return 0;
         }
     }
+    if (exists(%{$server_ref}, "quic_cred")) {
+        my int $qc = ::quic_credentials($server_ref, $recompiled->{"edge"}, Cannoli::Config::get_str(%cfg, "ssl.cert", ""), Cannoli::Config::get_str(%cfg, "ssl.key", ""));
+        if ($qc == 0) {
+            Cannoli::Log::error("reload: HTTP/3 certificates failed, keeping the running configuration");
+            return 0;
+        }
+        # the running QUIC processes keep their own copy (fork)
+        Cannoli::Http3::free_credentials($server_ref->{"quic_cred"});
+        $server_ref->{"quic_cred"} = $qc;
+    }
     $server_ref->{"edge"} = $recompiled->{"edge"};
     ::apply_settings($server_ref, %cfg);
     $server_ref->{"config"} = \%cfg;
@@ -3771,6 +3887,7 @@ func Cannoli_Server_rotate_workers(scalar $server_ref) void {
     }
     ::spawn_tickers($server_ref);
     ::spawn_streamer($server_ref);
+    ::spawn_quic_all($server_ref);
 
     my scalar $retiring = $server_ref->{"retiring_pids"};
     my int $kill_at = core::mono_ms() + $server_ref->{"shutdown_timeout"} * 1000;
@@ -3916,6 +4033,8 @@ func Cannoli_Server_master_loop(scalar $server_ref) void {
         if ($pid > 0 && $server_ref->{"running"} == 1) {
             my int $was_ticker = ::is_ticker($server_ref, $pid);
             my int $was_streamer = ::is_streamer($server_ref, $pid);
+            my int $quic_idx = ::is_quic($server_ref, $pid) == 1 ? $server_ref->{"quic_pids"}->{"" . $pid} : -1;
+            if ($quic_idx >= 0) { delete($server_ref->{"quic_pids"}->{"" . $pid}); }
             ::forget_child($server_ref, $pid);
             ::sb_release($pid);
 
@@ -3965,6 +4084,11 @@ func Cannoli_Server_master_loop(scalar $server_ref) void {
             }
             if ($was_streamer == 1) {
                 ::spawn_streamer($server_ref);
+                core::usleep(100000);
+                next;
+            }
+            if ($quic_idx >= 0) {
+                ::spawn_quic($server_ref, $quic_idx);
                 core::usleep(100000);
                 next;
             }
@@ -4150,6 +4274,7 @@ func Cannoli_Server_run(scalar $server_ref) int {
             }
             return 1;
         }
+        if (::bind_quic($server_ref) == 0) { return 1; }
     } elsif ($server_ref->{"ssl_only"} == 1) {
         say("Error: --ssl-only requires SSL to be enabled");
         return 1;
@@ -4173,6 +4298,7 @@ func Cannoli_Server_run(scalar $server_ref) int {
     ::spawn_workers($server_ref);
     ::spawn_tickers($server_ref);
     ::spawn_streamer($server_ref);
+    ::spawn_quic_all($server_ref);
     ::sd_notify("READY=1\nMAINPID=" . core::getpid() . "\nSTATUS=" . $server_ref->{"num_workers"} . " workers");
 
     # Run master loop
@@ -4183,6 +4309,7 @@ func Cannoli_Server_run(scalar $server_ref) int {
 
 # Run the server in single-process mode (for development)
 func Cannoli_Server_run_single(scalar $server_ref) int {
+    if ($server_ref->{"http3"} == 1) { say("Warning: HTTP/3 is not available in single-process (--dev) mode"); }
     $server_ref->{"single_process"} = 1;
     Cannoli::VMApp::set_dev_reload(1);
     if (::libraries_ok($server_ref) == 0) { return 1; }

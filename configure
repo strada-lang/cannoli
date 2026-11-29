@@ -1,0 +1,204 @@
+#!/bin/sh
+# Cannoli configure: find the compiler, Strada and the optional libraries,
+# and write config.mk for the Makefile. Every optional feature is built in
+# when its library is found, left out (with a note) when it is not, and
+# can be forced either way:
+#
+#   ./configure                      auto-detect everything
+#   ./configure --without-http3      build without HTTP/3 even if present
+#   ./configure --with-http3         fail unless HTTP/3 can be built
+#   ./configure --with-http3=bundled build ngtcp2/nghttp3 now (make quic-deps)
+#
+# "make" without running configure still works: it detects the same
+# libraries itself on every run.
+set -u
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT" || exit 1
+
+PREFIX=/usr/local
+STRADA_BIN=""
+STRADA_FLAGS_V=""
+WANT_CRYPT=auto
+WANT_BROTLI=auto
+WANT_NGHTTP2=auto; NGHTTP2_DIR=""
+WANT_HTTP3=auto; QUIC_DIR=""
+CC="${CC:-cc}"
+
+usage() {
+    cat <<USAGE
+Usage: ./configure [options]
+
+  --prefix=DIR            install into DIR/bin (default: /usr/local)
+  --with-strada=PATH      the Strada compiler (default: strada on PATH)
+  --debug                 unoptimized, fast builds (STRADA_FLAGS="-O0 --no-lto")
+
+Optional features (default: built in when found):
+  --with-http3[=DIR]      HTTP/3 (QUIC): ngtcp2 + nghttp3 + GnuTLS. DIR holds
+                          include/ and lib/; "bundled" builds pinned copies
+                          into build/quic now (needs libgnutls28-dev, a C++
+                          compiler, pkg-config). Without DIR: build/quic if it
+                          exists, else the system.
+  --without-http3
+  --with-nghttp2[=DIR]    HTTP/2 (libnghttp2-dev)
+  --without-nghttp2
+  --with-brotli           brotli compression (libbrotli-dev)
+  --without-brotli
+  --with-crypt            crypt(3) for bcrypt/SHA-crypt htpasswd entries
+  --without-crypt
+
+Environment: CC (default cc).
+USAGE
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        --prefix=*) PREFIX="${arg#*=}" ;;
+        --with-strada=*) STRADA_BIN="${arg#*=}" ;;
+        --debug) STRADA_FLAGS_V="-O0 --no-lto" ;;
+        --with-http3) WANT_HTTP3=yes ;;
+        --with-http3=*) WANT_HTTP3=yes; QUIC_DIR="${arg#*=}" ;;
+        --without-http3|--disable-http3) WANT_HTTP3=no ;;
+        --with-nghttp2|--with-http2) WANT_NGHTTP2=yes ;;
+        --with-nghttp2=*|--with-http2=*) WANT_NGHTTP2=yes; NGHTTP2_DIR="${arg#*=}" ;;
+        --without-nghttp2|--without-http2|--disable-http2) WANT_NGHTTP2=no ;;
+        --with-brotli) WANT_BROTLI=yes ;;
+        --without-brotli) WANT_BROTLI=no ;;
+        --with-crypt) WANT_CRYPT=yes ;;
+        --without-crypt) WANT_CRYPT=no ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "configure: unknown option $arg (see ./configure --help)" >&2; exit 2 ;;
+    esac
+done
+
+: > config.log
+ERRORS=0
+NOTES=""
+err() { echo "configure: error: $*" >&2; ERRORS=$((ERRORS + 1)); }
+note() { NOTES="$NOTES
+  - $*"; }
+
+TMP=$(mktemp -d 2>/dev/null || echo "/tmp/cannoli-configure.$$")
+mkdir -p "$TMP"
+trap 'rm -rf "$TMP"' EXIT
+
+# try_link "headers" "extra cc flags": does a program including the headers
+# compile and link with the flags? (logged in config.log)
+try_link() {
+    : > "$TMP/t.c"
+    for h in $1; do echo "#include <$h>" >> "$TMP/t.c"; done
+    echo 'int main(void){return 0;}' >> "$TMP/t.c"
+    echo "--- $CC t.c $2   ($1)" >> config.log
+    # shellcheck disable=SC2086
+    $CC "$TMP/t.c" $2 -o "$TMP/t" >> config.log 2>&1
+}
+
+check() { printf 'checking %s... ' "$1"; }
+result() { echo "$1"; }
+
+# --- required -------------------------------------------------------------
+check "for a C compiler"
+if try_link "stdio.h" ""; then result "$CC"; else result "no"; err "no working C compiler ($CC): install build-essential (or set CC)"; fi
+
+check "for strada"
+if [ -z "$STRADA_BIN" ]; then STRADA_BIN=$(command -v strada 2>/dev/null || true); fi
+if [ -n "$STRADA_BIN" ] && [ -x "$STRADA_BIN" ]; then result "$STRADA_BIN"
+else result "no"; err "the Strada compiler was not found: install it (https://github.com/strada-lang/strada-lang: ./configure && make && sudo make install) or pass --with-strada=PATH"; fi
+
+check "for zlib"
+if try_link "zlib.h" "-lz"; then result "yes"; else result "no"; err "zlib is required: install zlib1g-dev"; fi
+
+check "for OpenSSL"
+if try_link "openssl/ssl.h" "-lssl -lcrypto"; then result "yes"; else result "no"; err "OpenSSL is required (TLS, htpasswd hashes): install libssl-dev"; fi
+
+check "for libffi"
+if try_link "" "-lffi"; then result "yes"; else result "no"; err "libffi is required: install libffi-dev"; fi
+
+# --- optional -------------------------------------------------------------
+CRYPT_LIB=""
+check "for crypt(3)"
+if [ "$WANT_CRYPT" = no ]; then result "disabled"
+elif try_link "" "-lcrypt"; then CRYPT_LIB="-lcrypt"; result "yes (-lcrypt)"
+elif try_link "unistd.h" ""; then result "yes (libc)"     # macOS: in libc, nothing to link
+else
+    result "no"
+    if [ "$WANT_CRYPT" = yes ]; then err "crypt(3) requested but not found: install libcrypt-dev"; fi
+    note "no crypt(3): htpasswd files can use \$apr1\$ and {SHA} entries only (install libcrypt-dev for bcrypt / SHA-crypt)"
+fi
+
+BROTLI_FLAGS=""
+check "for brotli"
+if [ "$WANT_BROTLI" = no ]; then result "disabled"
+elif try_link "brotli/encode.h" "-lbrotlienc"; then BROTLI_FLAGS="-D CANNOLI_HAVE_BROTLI -lbrotlienc"; result "yes"
+else
+    result "no"
+    if [ "$WANT_BROTLI" = yes ]; then err "brotli requested but not found: install libbrotli-dev"; fi
+    note "no brotli: responses are compressed with gzip only (install libbrotli-dev)"
+fi
+
+NGHTTP2_FLAGS=""
+check "for nghttp2 (HTTP/2)"
+if [ "$WANT_NGHTTP2" = no ]; then result "disabled"
+else
+    F=""
+    [ -n "$NGHTTP2_DIR" ] && F="-I $NGHTTP2_DIR/include -L $NGHTTP2_DIR/lib"
+    if try_link "nghttp2/nghttp2.h" "$F -lnghttp2"; then
+        NGHTTP2_FLAGS="-D CANNOLI_HAVE_NGHTTP2 $F -l nghttp2"
+        result "yes${NGHTTP2_DIR:+ ($NGHTTP2_DIR)}"
+    else
+        result "no"
+        if [ "$WANT_NGHTTP2" = yes ]; then err "HTTP/2 requested but nghttp2 was not found${NGHTTP2_DIR:+ in $NGHTTP2_DIR}: install libnghttp2-dev"; fi
+        note "no HTTP/2: server.http2 is ignored (install libnghttp2-dev, or --with-nghttp2=DIR)"
+    fi
+fi
+
+HTTP3_FLAGS=""
+check "for ngtcp2 + nghttp3 + GnuTLS (HTTP/3)"
+if [ "$WANT_HTTP3" = no ]; then result "disabled"
+else
+    if [ "$QUIC_DIR" = bundled ]; then
+        result "building (tools/build_quic.sh)"
+        if tools/build_quic.sh "$ROOT/build/quic" >> config.log 2>&1; then QUIC_DIR="$ROOT/build/quic"
+        else err "building the bundled HTTP/3 libraries failed (see config.log; needs libgnutls28-dev, g++, pkg-config, curl)"; QUIC_DIR=""; fi
+        check "for ngtcp2 + nghttp3 + GnuTLS (HTTP/3)"
+    elif [ -z "$QUIC_DIR" ] && [ -f "$ROOT/build/quic/lib/libngtcp2.a" ]; then
+        QUIC_DIR="$ROOT/build/quic"
+    fi
+    F=""
+    [ -n "$QUIC_DIR" ] && F="-I $QUIC_DIR/include -L $QUIC_DIR/lib"
+    if try_link "ngtcp2/ngtcp2.h ngtcp2/ngtcp2_crypto_gnutls.h nghttp3/nghttp3.h gnutls/gnutls.h" "$F -lngtcp2_crypto_gnutls -lngtcp2 -lnghttp3 -lgnutls"; then
+        HTTP3_FLAGS="-D CANNOLI_HAVE_HTTP3 $F -l ngtcp2_crypto_gnutls -l ngtcp2 -l nghttp3 -l gnutls"
+        result "yes${QUIC_DIR:+ ($QUIC_DIR)}"
+    else
+        result "no"
+        if [ "$WANT_HTTP3" = yes ]; then err "HTTP/3 requested but its libraries were not found${QUIC_DIR:+ in $QUIC_DIR}: run ./configure --with-http3=bundled (or make quic-deps), or install ngtcp2/nghttp3 built with GnuTLS"; fi
+        note "no HTTP/3: server.http3 is ignored (./configure --with-http3=bundled builds it)"
+    fi
+fi
+
+if [ $ERRORS -gt 0 ]; then
+    echo "configure: $ERRORS problem(s); config.mk not written (details in config.log)" >&2
+    exit 1
+fi
+
+cat > config.mk <<MK
+# Generated by ./configure $* -- edit by re-running it.
+CANNOLI_CONFIGURED := 1
+STRADA := $STRADA_BIN
+PREFIX := $PREFIX
+CRYPT_LIB := $CRYPT_LIB
+BROTLI_FLAGS := $BROTLI_FLAGS
+NGHTTP2_FLAGS := $NGHTTP2_FLAGS
+HTTP3_FLAGS := $HTTP3_FLAGS
+MK
+[ -n "$STRADA_FLAGS_V" ] && echo "STRADA_FLAGS := $STRADA_FLAGS_V" >> config.mk
+
+yn() { [ -n "$1" ] && echo yes || echo no; }
+echo
+echo "Cannoli will be built with:"
+echo "  HTTP/2   $(yn "$NGHTTP2_FLAGS")"
+echo "  HTTP/3   $(yn "$HTTP3_FLAGS")"
+echo "  brotli   $(yn "$BROTLI_FLAGS")"
+echo "  install  $PREFIX/bin"
+[ -n "$NOTES" ] && echo "Notes:$NOTES"
+echo
+echo "config.mk written; now run: make"

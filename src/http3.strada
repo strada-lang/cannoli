@@ -1,0 +1,1297 @@
+/*
+ This file is part of the Strada Language (https://github.com/mjflick/strada-lang).
+ Copyright (c) 2026 Michael J. Flickinger
+ 
+ This program is free software: you can redistribute it and/or modify  
+ it under the terms of the GNU General Public License as published by  
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but 
+ WITHOUT ANY WARRANTY; without even the implied warranty of 
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU 
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License 
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+package Cannoli::Http3;
+
+# cannoli/src/http3.strada - HTTP/3 (RFC 9114) over QUIC (RFC 9000)
+#
+#   [server]
+#   http3 = on            # needs ssl.enabled: the same certificate and port, over UDP
+#   http3_workers = 1     # QUIC processes (SO_REUSEPORT spreads connections over them)
+#
+# QUIC is ngtcp2 with its GnuTLS backend, HTTP/3 framing and QPACK are
+# nghttp3; both are built by "make quic-deps" (or found on the system).
+# QUIC runs in processes of its own ("cannoli [quic]"): each owns one UDP
+# socket, bound by the master before the privilege drop, and runs an event
+# loop over its connections. A request, once its headers and body are in,
+# becomes the same request hash an HTTP/1.1 request does and is dispatched
+# in a green task of its own (pipeline, libraries, router), so a handler
+# that waits on the network does not hold up the other connections.
+# HTTPS responses advertise it (Alt-Svc: h3=":PORT"), which is how
+# browsers find out.
+#
+# Not done: address validation with Retry tokens (ngtcp2's 3x
+# amplification limit applies until the handshake), 0-RTT, connection
+# migration to another QUIC process, WebSockets over HTTP/3.
+
+__C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_gnutls.h>
+#include <nghttp3/nghttp3.h>
+#include <gnutls/gnutls.h>
+#include <gnutls/crypto.h>
+
+#define Q3_SCIDLEN 18
+#define Q3_MAX_CIDS 16
+#define Q3_MAX_HEADER_BYTES 65536
+
+typedef struct q3_stream {
+    int64_t id;
+    char *head; size_t head_len, head_cap;
+    char *method, *path, *authority, *scheme;
+    char *body; size_t body_len, body_cap;
+    int too_large, bad, ready, done;
+    uint8_t *rbody; size_t rlen; int rmapped;   /* response body (malloc'd or mmap'd) */
+    nghttp3_nv *nva; size_t nvlen; char *nvstore;
+    struct q3_stream *next;
+} q3_stream;
+
+struct q3_engine;
+
+typedef struct q3_conn {
+    struct q3_engine *e;
+    ngtcp2_conn *qc;
+    nghttp3_conn *h3;
+    gnutls_session_t tls;
+    ngtcp2_crypto_conn_ref ref;
+    struct sockaddr_storage local, remote;
+    socklen_t locallen, remotelen;
+    ngtcp2_cid cids[Q3_MAX_CIDS]; int ncids;
+    ngtcp2_ccerr last_error;
+    int closing, draining, dead;
+    uint8_t *closebuf; size_t closelen;
+    ngtcp2_tstamp close_until;
+    q3_stream *streams;
+    int64_t buffered;
+    int64_t serial;
+    int64_t nrequests;      /* requests begun on this connection */
+    struct q3_conn *next;
+} q3_conn;
+
+typedef struct q3_engine {
+    int fd, family;
+    int relay;              /* unix datagram socket to the other generation, or -1 */
+    int draining;           /* SIGTERM: GOAWAY sent, new connections relayed */
+    int final_goaway;       /* the final GOAWAY (a second after the notice) */
+    ngtcp2_tstamp drain_at;
+    gnutls_certificate_credentials_t cred;
+    gnutls_datum_t ticket_key;
+    uint8_t secret[32];
+    q3_conn *conns;
+    int nconns, max_conns;
+    int64_t serial;
+    int64_t max_body;
+    uint64_t idle_ms;
+    char err[256];
+} q3_engine;
+
+static int q3_debug = -1;
+static void Q3D(const char *fmt, ...) {
+    if (q3_debug < 0) q3_debug = getenv("CANNOLI_H3_DEBUG") != NULL;
+    if (!q3_debug) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[h3 %d] ", (int)getpid());
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+static ngtcp2_tstamp q3_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (ngtcp2_tstamp)ts.tv_sec * NGTCP2_SECONDS + (ngtcp2_tstamp)ts.tv_nsec;
+}
+
+static void q3_rand(uint8_t *d, size_t n) { gnutls_rnd(GNUTLS_RND_RANDOM, d, n); }
+
+static void q3_append(char **buf, size_t *len, size_t *cap, const char *d, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 1024;
+        while (nc < *len + n + 1) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, d, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+static void q3_free_stream(q3_stream *st) {
+    free(st->head); free(st->method); free(st->path); free(st->authority); free(st->scheme);
+    free(st->body);
+    if (st->rbody) { if (st->rmapped) munmap(st->rbody, st->rlen); else free(st->rbody); }
+    free(st->nva); free(st->nvstore);
+    free(st);
+}
+
+static q3_stream *q3_find_stream(q3_conn *c, int64_t id) {
+    for (q3_stream *s = c->streams; s; s = s->next) if (s->id == id) return s;
+    return NULL;
+}
+
+static void q3_add_cid(q3_conn *c, const ngtcp2_cid *cid) {
+    if (c->ncids < Q3_MAX_CIDS) c->cids[c->ncids++] = *cid;
+}
+
+static void q3_del_cid(q3_conn *c, const ngtcp2_cid *cid) {
+    for (int i = 0; i < c->ncids; i++) {
+        if (c->cids[i].datalen == cid->datalen && memcmp(c->cids[i].data, cid->data, cid->datalen) == 0) {
+            c->cids[i] = c->cids[--c->ncids];
+            return;
+        }
+    }
+}
+
+static q3_conn *q3_find_conn(q3_engine *e, const uint8_t *dcid, size_t len) {
+    for (q3_conn *c = e->conns; c; c = c->next) {
+        if (c->dead) continue;
+        for (int i = 0; i < c->ncids; i++)
+            if (c->cids[i].datalen == len && memcmp(c->cids[i].data, dcid, len) == 0) return c;
+    }
+    return NULL;
+}
+
+/* ---- sending: with the local address the packet came to (IP_PKTINFO) ---- */
+static void q3_send(q3_engine *e, const ngtcp2_path *path, const uint8_t *data, size_t len) {
+    struct iovec iov = { (void *)data, len };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = path->remote.addr;
+    msg.msg_namelen = path->remote.addrlen;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    union { char buf[CMSG_SPACE(sizeof(struct in6_pktinfo))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    const struct sockaddr *la = path->local.addr;
+    if (la && la->sa_family == AF_INET && e->family == AF_INET) {
+        msg.msg_control = u.buf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = IPPROTO_IP; cm->cmsg_type = IP_PKTINFO; cm->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+        struct in_pktinfo pk; memset(&pk, 0, sizeof(pk));
+        pk.ipi_spec_dst = ((const struct sockaddr_in *)la)->sin_addr;
+        memcpy(CMSG_DATA(cm), &pk, sizeof(pk));
+    } else if (la && la->sa_family == AF_INET6) {
+        msg.msg_control = u.buf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(struct in6_pktinfo));
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = IPPROTO_IPV6; cm->cmsg_type = IPV6_PKTINFO; cm->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
+        struct in6_pktinfo pk; memset(&pk, 0, sizeof(pk));
+        pk.ipi6_addr = ((const struct sockaddr_in6 *)la)->sin6_addr;
+        memcpy(CMSG_DATA(cm), &pk, sizeof(pk));
+    }
+    while (sendmsg(e->fd, &msg, 0) < 0 && errno == EINTR) {}
+}
+
+/* ---- HTTP/3 (nghttp3) callbacks ---- */
+static int q3h_acked(nghttp3_conn *h, int64_t id, uint64_t n, void *ud, void *sud) { (void)h; (void)id; (void)n; (void)ud; (void)sud; return 0; }
+
+static void q3_consume(q3_conn *c, int64_t id, size_t n) {
+    ngtcp2_conn_extend_max_stream_offset(c->qc, id, n);
+    ngtcp2_conn_extend_max_offset(c->qc, n);
+}
+
+static int q3h_recv_data(nghttp3_conn *h, int64_t id, const uint8_t *data, size_t len, void *ud, void *sud) {
+    (void)h; (void)sud;
+    q3_conn *c = ud;
+    q3_stream *st = q3_find_stream(c, id);
+    q3_consume(c, id, len);
+    if (!st) return 0;
+    if ((int64_t)(st->body_len + len) > c->e->max_body || c->buffered + (int64_t)len > c->e->max_body * 2 + 16777216) { st->too_large = 1; return 0; }
+    q3_append(&st->body, &st->body_len, &st->body_cap, (const char *)data, len);
+    c->buffered += (int64_t)len;
+    return 0;
+}
+
+static int q3h_deferred(nghttp3_conn *h, int64_t id, size_t n, void *ud, void *sud) { (void)h; (void)sud; q3_consume(ud, id, n); return 0; }
+
+static int q3h_begin_headers(nghttp3_conn *h, int64_t id, void *ud, void *sud) {
+    (void)sud;
+    q3_conn *c = ud;
+    q3_stream *st = calloc(1, sizeof(q3_stream));
+    if (!st) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    st->id = id;
+    c->nrequests++;
+    st->next = c->streams;
+    c->streams = st;
+    nghttp3_conn_set_stream_user_data(h, id, st);
+    return 0;
+}
+
+static int q3_has_ctl(const uint8_t *v, size_t n) {
+    for (size_t i = 0; i < n; i++) if (v[i] == '\r' || v[i] == '\n' || v[i] == 0) return 1;
+    return 0;
+}
+
+static int q3h_recv_header(nghttp3_conn *h, int64_t id, int32_t token, nghttp3_rcbuf *name, nghttp3_rcbuf *value,
+                           uint8_t flags, void *ud, void *sud) {
+    (void)h; (void)id; (void)token; (void)flags; (void)ud;
+    q3_stream *st = sud;
+    if (!st) return 0;
+    nghttp3_vec n = nghttp3_rcbuf_get_buf(name), v = nghttp3_rcbuf_get_buf(value);
+    if (st->head_len + n.len + v.len + 4 > Q3_MAX_HEADER_BYTES) { st->too_large = 1; return 0; }
+    if (q3_has_ctl(n.base, n.len) || q3_has_ctl(v.base, v.len)) { st->bad = 1; return 0; }
+    char **slot = NULL;
+    if (n.len == 7 && memcmp(n.base, ":method", 7) == 0) slot = &st->method;
+    else if (n.len == 5 && memcmp(n.base, ":path", 5) == 0) slot = &st->path;
+    else if (n.len == 10 && memcmp(n.base, ":authority", 10) == 0) slot = &st->authority;
+    else if (n.len == 7 && memcmp(n.base, ":scheme", 7) == 0) slot = &st->scheme;
+    if (slot) { free(*slot); *slot = strndup((const char *)v.base, v.len); return 0; }
+    if (n.len > 0 && n.base[0] == ':') { st->bad = 1; return 0; }
+    if (n.len == 4 && memcmp(n.base, "host", 4) == 0 && st->authority) return 0;   /* :authority wins */
+    q3_append(&st->head, &st->head_len, &st->head_cap, (const char *)n.base, n.len);
+    q3_append(&st->head, &st->head_len, &st->head_cap, ": ", 2);
+    q3_append(&st->head, &st->head_len, &st->head_cap, (const char *)v.base, v.len);
+    q3_append(&st->head, &st->head_len, &st->head_cap, "\r\n", 2);
+    return 0;
+}
+
+static int q3h_end_stream(nghttp3_conn *h, int64_t id, void *ud, void *sud) {
+    (void)h; (void)id; (void)ud;
+    q3_stream *st = sud;
+    if (st) st->ready = 1;
+    return 0;
+}
+
+static int q3h_stop_sending(nghttp3_conn *h, int64_t id, uint64_t code, void *ud, void *sud) {
+    (void)h; (void)sud;
+    q3_conn *c = ud;
+    ngtcp2_conn_shutdown_stream_read(c->qc, 0, id, code);
+    return 0;
+}
+
+static int q3h_reset_stream(nghttp3_conn *h, int64_t id, uint64_t code, void *ud, void *sud) {
+    (void)h; (void)sud;
+    q3_conn *c = ud;
+    ngtcp2_conn_shutdown_stream_write(c->qc, 0, id, code);
+    return 0;
+}
+
+static int q3h_stream_close(nghttp3_conn *h, int64_t id, uint64_t code, void *ud, void *sud) {
+    (void)h; (void)code; (void)sud;
+    q3_conn *c = ud;
+    q3_stream **pp = &c->streams;
+    while (*pp) {
+        if ((*pp)->id == id) { q3_stream *d = *pp; *pp = d->next; c->buffered -= (int64_t)d->body_len; q3_free_stream(d); break; }
+        pp = &(*pp)->next;
+    }
+    if (ngtcp2_is_bidi_stream(id)) ngtcp2_conn_extend_max_streams_bidi(c->qc, 1);
+    return 0;
+}
+
+static void q3h_rand(uint8_t *d, size_t n) { q3_rand(d, n); }
+
+/* the response body: all of it in one vector (it stays valid until the
+ * stream is closed, which is after the client acknowledged it) */
+static nghttp3_ssize q3_read_data(nghttp3_conn *h, int64_t id, nghttp3_vec *vec, size_t veccnt, uint32_t *pflags, void *ud, void *sud) {
+    (void)h; (void)id; (void)veccnt; (void)ud;
+    q3_stream *st = sud;
+    if (!st || !st->rbody) { *pflags |= NGHTTP3_DATA_FLAG_EOF; return 0; }
+    vec[0].base = st->rbody + st->head_len;
+    vec[0].len = st->rlen - st->head_len;
+    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+    return 1;
+}
+
+static int q3_setup_h3(q3_conn *c) {
+    if (c->h3) return 0;
+    if (ngtcp2_conn_get_streams_uni_left2(c->qc) < 3) return -1;
+    nghttp3_callbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.acked_stream_data = q3h_acked;
+    cb.stream_close = q3h_stream_close;
+    cb.recv_data = q3h_recv_data;
+    cb.deferred_consume = q3h_deferred;
+    cb.begin_headers = q3h_begin_headers;
+    cb.recv_header = q3h_recv_header;
+    cb.end_stream = q3h_end_stream;
+    cb.stop_sending = q3h_stop_sending;
+    cb.reset_stream = q3h_reset_stream;
+    cb.rand = q3h_rand;
+    nghttp3_settings s;
+    nghttp3_settings_default(&s);
+    s.qpack_max_dtable_capacity = 4096;
+    s.qpack_blocked_streams = 100;
+    if (nghttp3_conn_server_new(&c->h3, &cb, &s, nghttp3_mem_default(), c) != 0) return -1;
+    const ngtcp2_transport_params *p = ngtcp2_conn_get_local_transport_params2(c->qc);
+    nghttp3_conn_set_max_client_streams_bidi(c->h3, p->initial_max_streams_bidi);
+    int64_t ctrl, enc, dec;
+    if (ngtcp2_conn_open_uni_stream(c->qc, &ctrl, NULL) != 0 || nghttp3_conn_bind_control_stream(c->h3, ctrl) != 0) return -1;
+    if (ngtcp2_conn_open_uni_stream(c->qc, &enc, NULL) != 0 || ngtcp2_conn_open_uni_stream(c->qc, &dec, NULL) != 0) return -1;
+    if (nghttp3_conn_bind_qpack_streams(c->h3, enc, dec) != 0) return -1;
+    return 0;
+}
+
+/* ---- QUIC (ngtcp2) callbacks ---- */
+static int q3q_recv_stream_data(ngtcp2_conn *qc, uint32_t flags, int64_t id, uint64_t off, const uint8_t *data,
+                                size_t len, void *ud, void *sud) {
+    (void)qc; (void)off; (void)sud;
+    q3_conn *c = ud;
+    if (!c->h3) return 0;
+    nghttp3_ssize n = nghttp3_conn_read_stream2(c->h3, id, data, len, flags & NGTCP2_STREAM_DATA_FLAG_FIN, q3_now());
+    if (n < 0) {
+        ngtcp2_ccerr_set_application_error(&c->last_error, nghttp3_err_infer_quic_app_error_code((int)n), NULL, 0);
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    q3_consume(c, id, (size_t)n);
+    return 0;
+}
+
+static int q3q_acked(ngtcp2_conn *qc, int64_t id, uint64_t off, uint64_t len, void *ud, void *sud) {
+    (void)qc; (void)off; (void)sud;
+    q3_conn *c = ud;
+    if (c->h3 && nghttp3_conn_add_ack_offset(c->h3, id, len) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static int q3q_stream_close(ngtcp2_conn *qc, uint32_t flags, int64_t id, uint64_t rx, uint64_t tx, void *ud, void *sud) {
+    (void)qc; (void)sud;
+    q3_conn *c = ud;
+    if (!c->h3) return 0;
+    uint32_t f = NGHTTP3_STREAM_CLOSE_FLAG_NONE;
+    if (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) f |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
+    if (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) f |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
+    int rv = nghttp3_conn_close_stream2(c->h3, f, id, rx, tx);
+    if (rv == NGHTTP3_ERR_STREAM_NOT_FOUND) {
+        /* closed before nghttp3 saw it: give the stream credit back here */
+        if (ngtcp2_is_bidi_stream(id)) ngtcp2_conn_extend_max_streams_bidi(c->qc, 1);
+        return 0;
+    }
+    if (rv != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static int q3q_stream_reset(ngtcp2_conn *qc, int64_t id, uint64_t fs, uint64_t code, void *ud, void *sud) {
+    (void)qc; (void)fs; (void)code; (void)sud;
+    q3_conn *c = ud;
+    if (c->h3 && nghttp3_conn_shutdown_stream_read(c->h3, id) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static int q3q_extend_bidi(ngtcp2_conn *qc, uint64_t max, void *ud) {
+    (void)qc;
+    q3_conn *c = ud;
+    if (c->h3) nghttp3_conn_set_max_client_streams_bidi(c->h3, max);
+    return 0;
+}
+
+static int q3q_extend_stream_data(ngtcp2_conn *qc, int64_t id, uint64_t max, void *ud, void *sud) {
+    (void)qc; (void)max; (void)sud;
+    q3_conn *c = ud;
+    if (c->h3 && nghttp3_conn_unblock_stream(c->h3, id) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static void q3q_rand(uint8_t *d, size_t n, const ngtcp2_rand_ctx *rc) { (void)rc; q3_rand(d, n); }
+
+static int q3q_new_cid(ngtcp2_conn *qc, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token, size_t cidlen, void *ud) {
+    (void)qc;
+    q3_conn *c = ud;
+    q3_rand(cid->data, cidlen);
+    cid->datalen = cidlen;
+    if (ngtcp2_crypto_generate_stateless_reset_token(token->data, c->e->secret, sizeof(c->e->secret), cid) != 0)
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    q3_add_cid(c, cid);
+    return 0;
+}
+
+static int q3q_remove_cid(ngtcp2_conn *qc, const ngtcp2_cid *cid, void *ud) { (void)qc; q3_del_cid(ud, cid); return 0; }
+
+static int q3q_update_key(ngtcp2_conn *qc, uint8_t *rx_secret, uint8_t *tx_secret, ngtcp2_crypto_aead_ctx *rx_aead_ctx,
+                          uint8_t *rx_iv, ngtcp2_crypto_aead_ctx *tx_aead_ctx, uint8_t *tx_iv,
+                          const uint8_t *cur_rx, const uint8_t *cur_tx, size_t secretlen, void *ud) {
+    (void)ud;
+    uint8_t rx_key[64], tx_key[64];
+    if (ngtcp2_crypto_update_key(qc, rx_secret, tx_secret, rx_aead_ctx, rx_key, rx_iv, tx_aead_ctx, tx_key, tx_iv,
+                                 cur_rx, cur_tx, secretlen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    return 0;
+}
+
+static int q3q_recv_tx_key(ngtcp2_conn *qc, ngtcp2_encryption_level level, void *ud) {
+    (void)qc;
+    if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT) return 0;
+    return q3_setup_h3(ud) == 0 ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
+}
+
+static int q3q_handshake_completed(ngtcp2_conn *qc, void *ud) {
+    (void)qc;
+    q3_conn *c = ud;
+    gnutls_session_ticket_send(c->tls, 1, 0);
+    return 0;
+}
+
+static ngtcp2_conn *q3_get_conn(ngtcp2_crypto_conn_ref *ref) { return ((q3_conn *)ref->user_data)->qc; }
+
+static int q3_client_hello_cb(gnutls_session_t s, unsigned int htype, unsigned when, unsigned int incoming, const gnutls_datum_t *msg) {
+    (void)htype; (void)when; (void)incoming; (void)msg;
+    gnutls_datum_t alpn;
+    if (gnutls_alpn_get_selected_protocol(s, &alpn) != 0) return -1;
+    if (alpn.size != 2 || memcmp(alpn.data, "h3", 2) != 0) return -1;
+    return 0;
+}
+
+static void q3_free_conn(q3_conn *c) {
+    while (c->streams) { q3_stream *n = c->streams->next; q3_free_stream(c->streams); c->streams = n; }
+    if (c->h3) nghttp3_conn_del(c->h3);
+    if (c->qc) ngtcp2_conn_del(c->qc);
+    if (c->tls) gnutls_deinit(c->tls);
+    free(c->closebuf);
+    free(c);
+}
+
+/* A new connection for an Initial packet. */
+static q3_conn *q3_new_conn(q3_engine *e, const ngtcp2_pkt_hd *hd, const ngtcp2_path *path) {
+    if (e->nconns >= e->max_conns) return NULL;
+    q3_conn *c = calloc(1, sizeof(q3_conn));
+    if (!c) return NULL;
+    c->e = e;
+    memcpy(&c->local, path->local.addr, path->local.addrlen); c->locallen = path->local.addrlen;
+    memcpy(&c->remote, path->remote.addr, path->remote.addrlen); c->remotelen = path->remote.addrlen;
+    ngtcp2_ccerr_default(&c->last_error);
+
+    ngtcp2_callbacks cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
+    cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    cb.handshake_completed = q3q_handshake_completed;
+    cb.encrypt = ngtcp2_crypto_encrypt_cb;
+    cb.decrypt = ngtcp2_crypto_decrypt_cb;
+    cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    cb.recv_stream_data = q3q_recv_stream_data;
+    cb.acked_stream_data_offset = q3q_acked;
+    cb.rand = q3q_rand;
+    cb.remove_connection_id = q3q_remove_cid;
+    cb.update_key = q3q_update_key;
+    cb.stream_reset = q3q_stream_reset;
+    cb.extend_max_remote_streams_bidi = q3q_extend_bidi;
+    cb.extend_max_stream_data = q3q_extend_stream_data;
+    cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    cb.recv_tx_key = q3q_recv_tx_key;
+    cb.get_new_connection_id2 = q3q_new_cid;
+    cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+    cb.stream_close2 = q3q_stream_close;
+
+    ngtcp2_cid scid;
+    scid.datalen = Q3_SCIDLEN;
+    q3_rand(scid.data, scid.datalen);
+
+    ngtcp2_settings st;
+    ngtcp2_settings_default(&st);
+    st.initial_ts = q3_now();
+    st.max_window = 24 * 1024 * 1024;
+    st.max_stream_window = 16 * 1024 * 1024;
+    st.handshake_timeout = 10 * NGTCP2_SECONDS;
+    st.token = hd->token;
+    st.tokenlen = hd->tokenlen;
+
+    ngtcp2_transport_params p;
+    ngtcp2_transport_params_default(&p);
+    p.initial_max_stream_data_bidi_local = 256 * 1024;
+    p.initial_max_stream_data_bidi_remote = 256 * 1024;
+    p.initial_max_stream_data_uni = 256 * 1024;
+    p.initial_max_data = 1024 * 1024;
+    p.initial_max_streams_bidi = 100;
+    p.initial_max_streams_uni = 3;
+    p.max_idle_timeout = e->idle_ms * NGTCP2_MILLISECONDS;
+    p.stateless_reset_token_present = 1;
+    p.active_connection_id_limit = 7;
+    p.original_dcid = hd->dcid;
+    p.original_dcid_present = 1;
+    ngtcp2_crypto_generate_stateless_reset_token(p.stateless_reset_token, e->secret, sizeof(e->secret), &scid);
+
+    ngtcp2_path cpath;
+    cpath.local.addr = (struct sockaddr *)&c->local; cpath.local.addrlen = c->locallen;
+    cpath.remote.addr = (struct sockaddr *)&c->remote; cpath.remote.addrlen = c->remotelen;
+    cpath.user_data = NULL;
+    if (ngtcp2_conn_server_new(&c->qc, &hd->scid, &scid, &cpath, hd->version, &cb, &st, &p, NULL, c) != 0) { free(c); return NULL; }
+
+    if (gnutls_init(&c->tls, GNUTLS_SERVER | GNUTLS_NO_AUTO_SEND_TICKET | GNUTLS_NO_END_OF_EARLY_DATA) != 0) { q3_free_conn(c); return NULL; }
+    if (gnutls_priority_set_direct(c->tls, "%DISABLE_TLS13_COMPAT_MODE:NORMAL:-VERS-ALL:+VERS-TLS1.3:-CIPHER-ALL:+AES-128-GCM:+AES-256-GCM:+CHACHA20-POLY1305:+AES-128-CCM:-GROUP-ALL:+GROUP-X25519:+GROUP-SECP256R1:+GROUP-SECP384R1:+GROUP-SECP521R1", NULL) != 0
+        || gnutls_session_ticket_enable_server(c->tls, &e->ticket_key) != 0
+        || ngtcp2_crypto_gnutls_configure_server_session(c->tls) != 0
+        || gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, e->cred) != 0) { q3_free_conn(c); return NULL; }
+    gnutls_handshake_set_hook_function(c->tls, GNUTLS_HANDSHAKE_CLIENT_HELLO, GNUTLS_HOOK_POST, q3_client_hello_cb);
+    /* no 0-RTT: tickets then carry no early_data extension (QUIC allows
+     * only 0xffffffff there, and BoringSSL rejects anything else) */
+    c->ref.get_conn = q3_get_conn;
+    c->ref.user_data = c;
+    gnutls_session_set_ptr(c->tls, &c->ref);
+    gnutls_datum_t alpn = { (unsigned char *)"h3", 2 };
+    gnutls_alpn_set_protocols(c->tls, &alpn, 1, GNUTLS_ALPN_MANDATORY | GNUTLS_ALPN_SERVER_PRECEDENCE);
+    ngtcp2_conn_set_tls_native_handle(c->qc, c->tls);
+
+    c->serial = ++e->serial;
+    q3_add_cid(c, &scid);
+    q3_add_cid(c, &hd->dcid);       /* the client may resend Initials to it */
+    c->next = e->conns;
+    e->conns = c;
+    e->nconns++;
+    return c;
+}
+
+/* Close: send CONNECTION_CLOSE once and keep the connection around for
+ * 3 PTO to answer retransmissions with it. */
+static void q3_start_closing(q3_conn *c) {
+    if (c->closing || c->draining || c->dead) return;
+    Q3D("closing %p: error type %d code %llu", (void *)c, (int)c->last_error.type, (unsigned long long)c->last_error.error_code);
+    c->closing = 1;
+    if (ngtcp2_conn_in_closing_period2(c->qc) || ngtcp2_conn_in_draining_period2(c->qc)) { c->draining = 1; }
+    c->close_until = q3_now() + ngtcp2_conn_get_pto2(c->qc) * 3;
+    if (c->last_error.type == NGTCP2_CCERR_TYPE_IDLE_CLOSE || c->draining) return;
+    c->closebuf = malloc(NGTCP2_MAX_UDP_PAYLOAD_SIZE);
+    if (!c->closebuf) return;
+    ngtcp2_path_storage ps;
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_pkt_info pi;
+    ngtcp2_ssize n = ngtcp2_conn_write_connection_close(c->qc, &ps.path, &pi, c->closebuf, NGTCP2_MAX_UDP_PAYLOAD_SIZE, &c->last_error, q3_now());
+    if (n > 0) { c->closelen = (size_t)n; q3_send(c->e, &ps.path, c->closebuf, c->closelen); }
+}
+
+static ngtcp2_ssize q3_write_pkt(q3_conn *c, ngtcp2_path *path, ngtcp2_pkt_info *pi, uint8_t *dest, size_t destlen, ngtcp2_tstamp ts) {
+    nghttp3_vec vec[16];
+    for (;;) {
+        int64_t sid = -1;
+        int fin = 0;
+        nghttp3_ssize cnt = 0;
+        if (c->h3 && ngtcp2_conn_get_max_data_left2(c->qc)) {
+            cnt = nghttp3_conn_writev_stream(c->h3, &sid, &fin, vec, 16);
+            if (cnt < 0) {
+                ngtcp2_ccerr_set_application_error(&c->last_error, nghttp3_err_infer_quic_app_error_code((int)cnt), NULL, 0);
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+        }
+        ngtcp2_ssize ndatalen;
+        uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
+        if (fin) flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+        ngtcp2_ssize nw = ngtcp2_conn_writev_stream(c->qc, path, pi, dest, destlen, &ndatalen, flags, sid, (const ngtcp2_vec *)vec, (size_t)cnt, ts);
+        if (nw < 0) {
+            if (nw == NGTCP2_ERR_STREAM_DATA_BLOCKED) { nghttp3_conn_block_stream(c->h3, sid); continue; }
+            if (nw == NGTCP2_ERR_STREAM_SHUT_WR) { nghttp3_conn_shutdown_stream_write(c->h3, sid); continue; }
+            if (nw == NGTCP2_ERR_WRITE_MORE) {
+                if (nghttp3_conn_add_write_offset(c->h3, sid, (uint64_t)ndatalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+                continue;
+            }
+            ngtcp2_ccerr_set_liberr(&c->last_error, (int)nw, NULL, 0);
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        if (ndatalen >= 0 && sid >= 0 && c->h3) {
+            if (nghttp3_conn_add_write_offset(c->h3, sid, (uint64_t)ndatalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        return nw;
+    }
+}
+
+static void q3_write(q3_conn *c) {
+    if (c->dead || c->closing) return;
+    uint8_t buf[1500];
+    for (int i = 0; i < 64; i++) {
+        ngtcp2_path_storage ps;
+        ngtcp2_path_storage_zero(&ps);
+        ngtcp2_pkt_info pi;
+        ngtcp2_tstamp ts = q3_now();
+        ngtcp2_ssize n = q3_write_pkt(c, &ps.path, &pi, buf, ngtcp2_conn_get_max_tx_udp_payload_size(c->qc) < sizeof(buf) ? ngtcp2_conn_get_max_tx_udp_payload_size(c->qc) : sizeof(buf), ts);
+        if (n < 0) { q3_start_closing(c); return; }
+        ngtcp2_conn_update_pkt_tx_time(c->qc, ts);
+        if (n == 0) return;
+        q3_send(c->e, &ps.path, buf, (size_t)n);
+    }
+}
+
+/* Hand a datagram this process has no connection for to the other
+ * generation of the same slot (during a reload both read one socket). */
+static void q3_relay(q3_engine *e, const uint8_t *data, size_t len, const struct sockaddr_storage *remote, socklen_t rlen,
+                     const struct sockaddr_storage *local, socklen_t llen) {
+    if (e->relay < 0 || rlen > 255 || llen > 255) return;
+    Q3D("relay %zu bytes (first %02x)", len, len ? data[0] : 0);
+    uint8_t hdr[2 + 2 * sizeof(struct sockaddr_storage)];
+    size_t n = 0;
+    hdr[n++] = (uint8_t)rlen; memcpy(hdr + n, remote, rlen); n += rlen;
+    hdr[n++] = (uint8_t)llen; memcpy(hdr + n, local, llen); n += llen;
+    struct iovec iov[2] = { { hdr, n }, { (void *)data, len } };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov; msg.msg_iovlen = 2;
+    (void)sendmsg(e->relay, &msg, MSG_DONTWAIT);
+}
+
+static void q3_read_one(q3_engine *e, const uint8_t *data, size_t len, struct sockaddr_storage *remote, socklen_t rlen,
+                        struct sockaddr_storage *local, socklen_t llen, int relayed) {
+    ngtcp2_version_cid vc;
+    int rv = ngtcp2_pkt_decode_version_cid(&vc, data, len, Q3_SCIDLEN);
+    ngtcp2_path path;
+    path.local.addr = (struct sockaddr *)local; path.local.addrlen = llen;
+    path.remote.addr = (struct sockaddr *)remote; path.remote.addrlen = rlen;
+    path.user_data = NULL;
+    if (rv == NGTCP2_ERR_VERSION_NEGOTIATION) {
+        uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+        uint32_t sv[2] = { 0x1a2a3a4aU, NGTCP2_PROTO_VER_V1 };
+        uint8_t ub; q3_rand(&ub, 1);
+        ngtcp2_ssize n = ngtcp2_pkt_write_version_negotiation(buf, sizeof(buf), ub, vc.scid, vc.scidlen, vc.dcid, vc.dcidlen, sv, 2);
+        if (n > 0) q3_send(e, &path, buf, (size_t)n);
+        return;
+    }
+    if (rv != 0) return;
+    q3_conn *c = q3_find_conn(e, vc.dcid, vc.dcidlen);
+    int fresh = 0;
+    if (!c) {
+        ngtcp2_pkt_hd hd;
+        /* not ours: a new connection (an Initial, unless this process is
+         * draining), else possibly the other generation's */
+        if (e->draining || ngtcp2_accept(&hd, data, len) != 0) {
+            if (!relayed) q3_relay(e, data, len, remote, rlen, local, llen);
+            return;
+        }
+        c = q3_new_conn(e, &hd, &path);
+        Q3D("new connection %p from %s packet", (void *)c, relayed ? "a relayed" : "a direct");
+        if (!c) return;
+        fresh = 1;
+    }
+    if (c->closing) {
+        if (c->closebuf && c->closelen) {
+            ngtcp2_path cp = { { (struct sockaddr *)&c->local, c->locallen }, { (struct sockaddr *)&c->remote, c->remotelen }, NULL };
+            q3_send(e, &cp, c->closebuf, c->closelen);
+        }
+        return;
+    }
+    ngtcp2_pkt_info pi = { 0 };
+    rv = ngtcp2_conn_read_pkt(c->qc, &path, &pi, data, len, q3_now());
+    if (rv != 0) {
+        Q3D("read_pkt on %p: %s", (void *)c, ngtcp2_strerror(rv));
+        if (rv == NGTCP2_ERR_DRAINING) { c->closing = 1; c->draining = 1; c->close_until = q3_now() + ngtcp2_conn_get_pto2(c->qc) * 3; return; }
+        if (rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_RETRY) {
+            /* A new connection whose first packet is not the start of the
+             * handshake (ERR_RETRY: a later part of a ClientHello split over
+             * packets): during a reload the other generation read the first
+             * part, so it is that one's. */
+            c->dead = 1;
+            if (fresh && !relayed) q3_relay(e, data, len, remote, rlen, local, llen);
+            return;
+        }
+        if (rv == NGTCP2_ERR_CRYPTO) {
+            if (!c->last_error.error_code) ngtcp2_ccerr_set_tls_alert(&c->last_error, ngtcp2_conn_get_tls_alert2(c->qc), NULL, 0);
+        } else if (!c->last_error.error_code) {
+            ngtcp2_ccerr_set_liberr(&c->last_error, rv, NULL, 0);
+        }
+        q3_start_closing(c);
+        return;
+    }
+    /* remember where this connection's packets arrive (pktinfo) */
+    memcpy(&c->local, local, llen); c->locallen = llen;
+}
+
+/* Remove dead and finished-closing connections. */
+static void q3_reap(q3_engine *e) {
+    ngtcp2_tstamp now = q3_now();
+    q3_conn **pp = &e->conns;
+    while (*pp) {
+        q3_conn *c = *pp;
+        if (c->dead || (c->closing && now >= c->close_until)) {
+            *pp = c->next;
+            e->nconns--;
+            q3_free_conn(c);
+            continue;
+        }
+        pp = &c->next;
+    }
+}
+#endif
+}
+
+func Cannoli_Http3_available() int {
+    my scalar $r = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        r = strada_new_int(1);
+#endif
+    }
+    return $r;
+}
+
+# The UDP socket for a QUIC process, bound to host:port with SO_REUSEPORT
+# (so several QUIC processes share the port) and packet-info enabled.
+func Cannoli_Http3_bind(str $host, int $port) int {
+    my scalar $r = -1;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        char *h = strada_to_str(host);
+        const char *hh = (h && *h && strcmp(h, "*") != 0) ? h : "::";
+        struct addrinfo hints, *res = NULL;
+        char ps[16];
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+        snprintf(ps, sizeof(ps), "%d", (int)strada_to_int(port));
+        int fd = -1;
+        if (getaddrinfo(hh, ps, &hints, &res) == 0 && res) {
+            fd = socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (fd >= 0) {
+                int one = 1, zero = 0;
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+                if (res->ai_family == AF_INET6) {
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+                    setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+                }
+                setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
+                int dontfrag = IP_PMTUDISC_DO;
+                setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &dontfrag, sizeof(dontfrag));
+                if (bind(fd, res->ai_addr, res->ai_addrlen) != 0) { close(fd); fd = -1; }
+            }
+            freeaddrinfo(res);
+        }
+        free(h);
+        r = strada_new_int(fd);
+#endif
+    }
+    return $r;
+}
+
+# Certificates for QUIC (GnuTLS), loaded in the master before the
+# privilege drop: the listener's pair first (the default), then each
+# vhost's, which GnuTLS picks by SNI. 0 (and a message on stderr) when one
+# does not load.
+func Cannoli_Http3_credentials(str $cert, str $key, scalar $vhosts) int {
+    my int $h = ::cred_new();
+    if ($h == 0) { return 0; }
+    my array @pairs = ([$cert, $key]);
+    if (defined($vhosts)) {
+        foreach my scalar $v (@{$vhosts}) { push(@pairs, ["" . $v->{"cert"}, "" . $v->{"key"}]); }
+    }
+    foreach my scalar $pr (@pairs) {
+        my str $err = ::cred_add($h, "" . $pr->[0], "" . $pr->[1]);
+        if (length($err) > 0) {
+            say("Error: HTTP/3: certificate " . $pr->[0] . " / key " . $pr->[1] . ": " . $err);
+            ::free_credentials($h);
+            return 0;
+        }
+    }
+    return $h;
+}
+
+func Cannoli_Http3_cred_new() int {
+    my scalar $h = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        gnutls_certificate_credentials_t cred = NULL;
+        if (gnutls_certificate_allocate_credentials(&cred) == 0) h = strada_new_int((int64_t)(intptr_t)cred);
+#endif
+    }
+    return $h;
+}
+
+func Cannoli_Http3_cred_add(int $h, str $cert, str $key) str {
+    my scalar $err = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        char *c = strada_to_str(cert), *k = strada_to_str(key);
+        int rv = gnutls_certificate_set_x509_key_file((gnutls_certificate_credentials_t)(intptr_t)strada_to_int(h), c, k, GNUTLS_X509_FMT_PEM);
+        if (rv < 0) err = strada_new_str(gnutls_strerror(rv));
+        free(c); free(k);
+#endif
+    }
+    return "" . $err;
+}
+
+func Cannoli_Http3_free_credentials(int $h) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        if (strada_to_int(h)) gnutls_certificate_free_credentials((gnutls_certificate_credentials_t)(intptr_t)strada_to_int(h));
+#endif
+    }
+}
+
+# A unix datagram socket pair for one QUIC slot: the two generations that
+# overlap during a reload pass each other's datagrams over it.
+func Cannoli_Http3_relay_pair() scalar {
+    my scalar $a = -1;
+    my scalar $b = -1;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) == 0) {
+            int sz = 4 << 20;
+            setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+            setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+            a = strada_new_int(sv[0]); b = strada_new_int(sv[1]);
+        }
+#endif
+    }
+    return [$a, $b];
+}
+
+# Engine for one QUIC process (0 on failure).
+func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $idle_ms, int $max_conns) int {
+    my scalar $h = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = calloc(1, sizeof(q3_engine));
+        if (e) {
+            e->fd = (int)strada_to_int(fd);
+            e->relay = (int)strada_to_int(relay);
+            struct sockaddr_storage ss; socklen_t sl = sizeof(ss);
+            getsockname(e->fd, (struct sockaddr *)&ss, &sl);
+            e->family = ss.ss_family;
+            e->max_body = strada_to_int(max_body);
+            e->idle_ms = (uint64_t)strada_to_int(idle_ms);
+            e->max_conns = (int)strada_to_int(max_conns);
+            e->cred = (gnutls_certificate_credentials_t)(intptr_t)strada_to_int(cred);
+            q3_rand(e->secret, sizeof(e->secret));
+            if (gnutls_session_ticket_key_generate(&e->ticket_key) != 0) free(e);
+            else h = strada_new_int((int64_t)(intptr_t)e);
+        }
+#endif
+    }
+    return $h;
+}
+
+# Read every waiting datagram and feed it to its connection.
+func Cannoli_Http3_read(int $h) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        uint8_t buf[65536];
+        for (int i = 0; i < 1024; i++) {
+            struct sockaddr_storage remote;
+            struct iovec iov = { buf, sizeof(buf) };
+            union { char b[CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(struct in_pktinfo))]; struct cmsghdr a; } u;
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_name = &remote; msg.msg_namelen = sizeof(remote);
+            msg.msg_iov = &iov; msg.msg_iovlen = 1;
+            msg.msg_control = u.b; msg.msg_controllen = sizeof(u.b);
+            ssize_t n = recvmsg(e->fd, &msg, 0);
+            if (n < 0) break;
+            struct sockaddr_storage local;
+            socklen_t llen = sizeof(local);
+            getsockname(e->fd, (struct sockaddr *)&local, &llen);
+            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO) {
+                    struct in_pktinfo pk; memcpy(&pk, CMSG_DATA(cm), sizeof(pk));
+                    int port = ((struct sockaddr_in *)&local)->sin_port;
+                    if (local.ss_family == AF_INET6) port = ((struct sockaddr_in6 *)&local)->sin6_port;
+                    if (remote.ss_family == AF_INET) {
+                        struct sockaddr_in *l4 = (struct sockaddr_in *)&local;
+                        memset(l4, 0, sizeof(*l4));
+                        l4->sin_family = AF_INET; l4->sin_port = port; l4->sin_addr = pk.ipi_addr;
+                        llen = sizeof(*l4);
+                    } else {
+                        struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&local;
+                        memset(l6, 0, sizeof(*l6));
+                        l6->sin6_family = AF_INET6; l6->sin6_port = port;
+                        l6->sin6_addr.s6_addr[10] = 0xff; l6->sin6_addr.s6_addr[11] = 0xff;
+                        memcpy(&l6->sin6_addr.s6_addr[12], &pk.ipi_addr, 4);
+                        llen = sizeof(*l6);
+                    }
+                } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
+                    struct in6_pktinfo pk; memcpy(&pk, CMSG_DATA(cm), sizeof(pk));
+                    struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&local;
+                    int port = l6->sin6_port;
+                    memset(l6, 0, sizeof(*l6));
+                    l6->sin6_family = AF_INET6; l6->sin6_port = port; l6->sin6_addr = pk.ipi6_addr;
+                    llen = sizeof(*l6);
+                }
+            }
+            q3_read_one(e, buf, (size_t)n, &remote, msg.msg_namelen, &local, llen, 0);
+        }
+        /* datagrams the other generation passed on */
+        for (int i = 0; e->relay >= 0 && i < 1024; i++) {
+            ssize_t n = recv(e->relay, buf, sizeof(buf), MSG_DONTWAIT);
+            if (n < 2) break;
+            size_t rl = buf[0];
+            if ((size_t)n < 2 + rl || rl > sizeof(struct sockaddr_storage)) continue;
+            size_t ll = buf[1 + rl];
+            if ((size_t)n < 2 + rl + ll || ll > sizeof(struct sockaddr_storage)) continue;
+            struct sockaddr_storage remote, local;
+            memset(&remote, 0, sizeof(remote)); memset(&local, 0, sizeof(local));
+            memcpy(&remote, buf + 1, rl);
+            memcpy(&local, buf + 2 + rl, ll);
+            q3_read_one(e, buf + 2 + rl + ll, (size_t)n - 2 - rl - ll, &remote, (socklen_t)rl, &local, (socklen_t)ll, 1);
+        }
+#endif
+    }
+}
+
+# Write what every connection has to send; handle timers; drop finished
+# connections. Returns ms until the next timer (capped at $max_ms).
+func Cannoli_Http3_tick(int $h, int $max_ms) int {
+    my scalar $r = 1000;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        ngtcp2_tstamp now = q3_now();
+        int64_t wait = strada_to_int(max_ms);
+        if (e->draining && !e->final_goaway && now >= e->drain_at + NGTCP2_SECONDS) {
+            e->final_goaway = 1;
+            for (q3_conn *c = e->conns; c; c = c->next) {
+                if (c->dead || c->closing || !c->h3) continue;
+                nghttp3_conn_shutdown(c->h3);
+            }
+        }
+        for (q3_conn *c = e->conns; c; c = c->next) {
+            if (c->dead) continue;
+            if (e->final_goaway && !c->closing && !c->streams) {
+                /* nothing left in flight: close politely */
+                ngtcp2_ccerr_set_application_error(&c->last_error, NGHTTP3_H3_NO_ERROR, NULL, 0);
+                q3_start_closing(c);
+            }
+            if (!c->closing) {
+                ngtcp2_tstamp exp = ngtcp2_conn_get_expiry2(c->qc);
+                if (exp <= now) {
+                    int rv = ngtcp2_conn_handle_expiry(c->qc, now);
+                    if (rv != 0) {
+                        if (rv == NGTCP2_ERR_IDLE_CLOSE) { c->dead = 1; continue; }
+                        ngtcp2_ccerr_set_liberr(&c->last_error, rv, NULL, 0);
+                        q3_start_closing(c);
+                        continue;
+                    }
+                }
+                q3_write(c);
+                exp = ngtcp2_conn_get_expiry2(c->qc);
+                if (exp != UINT64_MAX) {
+                    int64_t ms = exp > now ? (int64_t)((exp - now) / NGTCP2_MILLISECONDS) : 0;
+                    if (ms < wait) wait = ms;
+                }
+            } else {
+                int64_t ms = c->close_until > now ? (int64_t)((c->close_until - now) / NGTCP2_MILLISECONDS) : 0;
+                if (ms < wait) wait = ms;
+            }
+        }
+        q3_reap(e);
+        if (wait < 1) wait = 1;
+        r = strada_new_int(wait);
+#endif
+    }
+    return $r;
+}
+
+func Cannoli_Http3_connections(int $h) int {
+    my scalar $r = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        r = strada_new_int(e ? e->nconns : 0);
+#endif
+    }
+    return $r;
+}
+
+# Tell every connection the server is going away (GOAWAY + close).
+func Cannoli_Http3_shutdown(int $h) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        /* Graceful, in two steps (as for HTTP/2): a shutdown notice now
+         * (requests still accepted, for a client that connected just
+         * before), the final GOAWAY a second later; then connections with
+         * nothing in flight close. New connections go to the next
+         * generation from now on. */
+        e->draining = 1;
+        e->drain_at = q3_now();
+        for (q3_conn *c = e->conns; c; c = c->next) {
+            if (c->dead || c->closing) continue;
+            /* not to a connection that has not sent a request yet: it may
+             * have connected in the instant before, and some clients will
+             * not start a request after any GOAWAY */
+            if (c->h3 && c->nrequests > 0) nghttp3_conn_submit_shutdown_notice(c->h3);
+            q3_write(c);
+        }
+#endif
+    }
+}
+
+# The next complete request: {"conn", "id", "raw", "error", "peer"} or undef.
+func Cannoli_Http3_next(int $h) scalar {
+    my scalar $conn = 0;
+    my scalar $id = -1;
+    my scalar $raw = "";
+    my scalar $err = "";
+    my scalar $peer = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        for (q3_conn *c = e->conns; c && strada_to_int(id) < 0; c = c->next) {
+            if (c->dead || c->closing) continue;
+            q3_stream *pick = NULL;
+            for (q3_stream *st = c->streams; st; st = st->next) if (st->ready && !st->done) pick = st;
+            if (!pick) continue;
+            pick->done = 1;
+            conn = strada_new_int(c->serial);
+            id = strada_new_int(pick->id);
+            const char *ee = pick->too_large ? "too_large" : (pick->bad || !pick->method || !pick->path) ? "bad" : "";
+            err = strada_new_str(ee);
+            char ip[INET6_ADDRSTRLEN] = "";
+            if (c->remote.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&c->remote)->sin_addr, ip, sizeof(ip));
+            else inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&c->remote)->sin6_addr, ip, sizeof(ip));
+            peer = strada_new_str(strncmp(ip, "::ffff:", 7) == 0 ? ip + 7 : ip);
+            if (!*ee) {
+                char *t = NULL; size_t tl = 0, tc = 0;
+                q3_append(&t, &tl, &tc, pick->method, strlen(pick->method));
+                q3_append(&t, &tl, &tc, " ", 1);
+                q3_append(&t, &tl, &tc, pick->path, strlen(pick->path));
+                q3_append(&t, &tl, &tc, " HTTP/1.1\r\n", 11);
+                if (pick->authority) {
+                    q3_append(&t, &tl, &tc, "host: ", 6);
+                    q3_append(&t, &tl, &tc, pick->authority, strlen(pick->authority));
+                    q3_append(&t, &tl, &tc, "\r\n", 2);
+                }
+                if (pick->head) q3_append(&t, &tl, &tc, pick->head, pick->head_len);
+                if (pick->body_len > 0 && !(pick->head && strstr(pick->head, "content-length:"))) {
+                    char cl[64];
+                    int k = snprintf(cl, sizeof(cl), "content-length: %zu\r\n", pick->body_len);
+                    q3_append(&t, &tl, &tc, cl, (size_t)k);
+                }
+                q3_append(&t, &tl, &tc, "\r\n", 2);
+                if (pick->body_len) q3_append(&t, &tl, &tc, pick->body, pick->body_len);
+                raw = strada_new_str_len(t ? t : "", tl);
+                free(t);
+            }
+        }
+#endif
+    }
+    if ($id < 0) { return undef; }
+    return {"conn" => $conn, "id" => $id, "raw" => "" . $raw, "error" => "" . $err, "peer" => "" . $peer};
+}
+
+# Answer a stream. $head: "name: value\r\n" lines; the body is $body, or a
+# part of $file (mapped, so it stays valid until the client acknowledges it).
+func Cannoli_Http3_respond(int $h, int $conn, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
+    my scalar $r = -1;
+    __C__ {
+#ifdef CANNOLI_HAVE_HTTP3
+        q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
+        q3_conn *c = NULL;
+        for (q3_conn *x = e->conns; x; x = x->next) if (x->serial == strada_to_int(conn)) c = x;
+        q3_stream *st = (c && !c->dead && !c->closing && c->h3) ? q3_find_stream(c, strada_to_int(id)) : NULL;
+        if (st) {
+            size_t hn = 0; const char *hd = "";
+            if (head && !STRADA_IS_TAGGED_INT(head) && head->type == STRADA_STR && head->value.pv) { hd = head->value.pv; hn = STRADA_STR_BYTELEN(head); }
+            size_t lines = 1;
+            for (size_t i = 0; i < hn; i++) if (hd[i] == '\n') lines++;
+            st->nva = calloc(lines + 1, sizeof(nghttp3_nv));
+            st->nvstore = malloc(hn + 16);
+            char *store = st->nvstore;
+            int sl = snprintf(store, 16, "%d", (int)strada_to_int(status));
+            size_t k = 0;
+            st->nva[k].name = (uint8_t *)":status"; st->nva[k].namelen = 7;
+            st->nva[k].value = (uint8_t *)store; st->nva[k].valuelen = (size_t)sl;
+            st->nva[k].flags = NGHTTP3_NV_FLAG_NONE;
+            k++;
+            char *w = store + sl + 1;
+            const char *p = hd, *end = hd + hn;
+            while (p < end) {
+                const char *eol = memchr(p, '\n', (size_t)(end - p));
+                if (!eol) eol = end;
+                const char *colon = memchr(p, ':', (size_t)(eol - p));
+                if (colon && colon > p) {
+                    size_t nl = (size_t)(colon - p);
+                    char *nm = w;
+                    for (size_t i = 0; i < nl; i++) nm[i] = (char)((p[i] >= 'A' && p[i] <= 'Z') ? p[i] + 32 : p[i]);
+                    w += nl;
+                    const char *v = colon + 1;
+                    while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                    const char *ve = eol;
+                    while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ')) ve--;
+                    char *vv = w;
+                    memcpy(vv, v, (size_t)(ve - v));
+                    w += (size_t)(ve - v);
+                    st->nva[k].name = (uint8_t *)nm; st->nva[k].namelen = nl;
+                    st->nva[k].value = (uint8_t *)vv; st->nva[k].valuelen = (size_t)(ve - v);
+                    st->nva[k].flags = NGHTTP3_NV_FLAG_NONE;
+                    k++;
+                }
+                p = eol < end ? eol + 1 : end;
+            }
+            st->nvlen = k;
+            int has_body = !strada_to_int(no_body);
+            char *f = strada_to_str(file);
+            if (has_body && f && *f) {
+                int fd = open(f, O_RDONLY | O_CLOEXEC);
+                int64_t off = strada_to_int(offset), ln = strada_to_int(len);
+                if (fd >= 0 && ln > 0) {
+                    long pg = sysconf(_SC_PAGESIZE);
+                    int64_t aoff = off - (off % pg);
+                    void *m = mmap(NULL, (size_t)(ln + (off - aoff)), PROT_READ, MAP_PRIVATE, fd, aoff);
+                    if (m != MAP_FAILED) {
+                        /* keep the whole mapping; serve from its offset */
+                        st->rbody = m; st->rlen = (size_t)(ln + (off - aoff)); st->rmapped = 1;
+                        st->head_len = (size_t)(off - aoff);   /* reused: start offset in the mapping */
+                    } else has_body = 0;
+                } else has_body = 0;
+                if (fd >= 0) close(fd);
+            } else if (has_body) {
+                size_t bn = 0; const char *bd = "";
+                if (body && !STRADA_IS_TAGGED_INT(body) && body->type == STRADA_STR && body->value.pv) { bd = body->value.pv; bn = STRADA_STR_BYTELEN(body); }
+                if (bn == 0) has_body = 0;
+                else { st->rbody = malloc(bn); memcpy(st->rbody, bd, bn); st->rlen = bn; st->head_len = 0; }
+            }
+            free(f);
+            nghttp3_data_reader dr = { q3_read_data };
+            int rv = nghttp3_conn_submit_response(c->h3, st->id, st->nva, st->nvlen, has_body ? &dr : NULL);
+            if (rv == 0) q3_write(c);
+            r = strada_new_int(rv == 0 ? 0 : -1);
+        }
+#endif
+    }
+    return $r;
+}
+
+# The QUIC process: one UDP socket, every connection that arrives on it.
+#
+# The process is an event loop (like a loop worker): a handler that blocks
+# the process (sleep(), a blocking client library) holds up every HTTP/3
+# connection until it returns, and the master's stuck-worker check
+# (server.handler_timeout) watches the loop's heartbeat.
+# On SIGTERM (shutdown, or a SIGHUP's new generation) it sends GOAWAY,
+# lets the requests in flight finish (up to server.shutdown_timeout) and
+# passes datagrams for connections it does not have to the other
+# generation over $relay.
+func Cannoli_Http3_serve(scalar $server_ref, int $fd, int $cred, int $relay) void {
+    $server_ref->{"loop_mode"} = 1;     # handlers park instead of blocking
+    my int $idle_ms = $server_ref->{"keep_alive_timeout"} * 1000;
+    if ($idle_ms < 30000) { $idle_ms = 30000; }
+    my int $h = ::engine($fd, $cred, $relay, $server_ref->{"max_body_size"}, $idle_ms, 10000);
+    if ($h == 0) { return; }
+    my int $parent = core::getppid();
+    my int $drain_ms = $server_ref->{"shutdown_timeout"} * 1000;
+    my scalar $loop = Async::Loop::new();
+    Cannoli::Server::sb_watch(1);
+    $loop->spawn(fn () {
+        my int $wait = 10;
+        my int $stop_at = 0;
+        while (1) {
+            if ($relay >= 0) { Cannoli::Proxy::wait2($fd, $relay, $wait); }
+            else { core::coro_yield_io($fd, "r", $wait); }
+            Cannoli::Server::touch();
+            ::read($h);
+            my scalar $st = ::next($h);
+            while (defined($st)) {
+                my scalar $one = $st;
+                $loop->spawn(fn () {
+                    try { ::stream_request($server_ref, $h, $one); }
+                    catch ($e) { Cannoli::Log::error("HTTP/3 request from " . $one->{"peer"} . " failed: " . $e); }
+                });
+                $st = ::next($h);
+            }
+            $wait = ::tick($h, 1000);
+            if ($stop_at == 0 && (core::getppid() != $parent || Cannoli::Server::is_draining() == 1)) {
+                ::shutdown($h);
+                $stop_at = core::mono_ms() + $drain_ms;
+            }
+            if ($stop_at > 0) {
+                if (::connections($h) == 0 || core::mono_ms() > $stop_at) { last; }
+                if ($wait > 100) { $wait = 100; }
+            }
+        }
+    });
+    $loop->run();
+}
+
+# One HTTP/3 request, dispatched like an HTTP/1.1 one.
+func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
+    my int $cid = $st->{"conn"};
+    my int $id = $st->{"id"};
+    if ($st->{"error"} eq "too_large") {
+        my hash %r413 = Cannoli::Response::payload_too_large($server_ref->{"max_body_size"});
+        ::respond_res($server_ref, $h, $cid, $id, %r413, 0, "");
+        return;
+    }
+    if ($st->{"error"} eq "bad") {
+        my hash %r400 = Cannoli::Response::error_page(400, "Bad Request");
+        ::respond_res($server_ref, $h, $cid, $id, %r400, 0, "");
+        return;
+    }
+    my hash %start = core::gettimeofday();
+    my hash %req = Cannoli::Request::parse($st->{"raw"});
+    $req{"http_version"} = "HTTP/3";
+    my scalar $conn = {"peer" => $st->{"peer"}, "tls" => 1, "requests" => 0};
+    Cannoli::Server::apply_client_info($server_ref, $conn, \%req);
+    my str $request_id = Cannoli::Server::request_id($server_ref, \%req);
+    $req{"request_id"} = $request_id;
+    $req{"_h2"} = 1;        # streamed responses are collected, no upgrades (as over HTTP/2)
+    $req{"_h3"} = 1;
+
+    my hash %res = ();
+    my scalar $c = undef;
+    my scalar $after = undef;
+    my str $hp = $server_ref->{"health_path"};
+    if (length($hp) > 0 && $req{"path"} eq $hp) {
+        %res = Cannoli::Response::json(200, Cannoli::Server::sb_health());
+    } elsif ($server_ref->{"rate_limit"} > 0
+             && Cannoli::Server::ip_in_list($req{"remote_addr"}, $server_ref->{"trusted_proxies"}) == 0
+             && Cannoli::Server::sb_rate($req{"remote_addr"}, $server_ref->{"rate_limit"}, $server_ref->{"rate_limit_window"}) == 0) {
+        %res = Cannoli::Response::error_page(429, "Too Many Requests");
+    } else {
+        try {
+            my scalar $d = Cannoli::Server::dispatch($server_ref, \%req);
+            %res = %{$d->{"res"}};
+            $c = $d->{"c"};
+            $after = $d->{"after"};
+            if (defined($c) && exists(%{$c}, "_h2_body")) {
+                %res = %{$c->{"_h2_res"}};
+                Cannoli::Response::body(%res, "" . $c->{"_h2_body"});
+            }
+        } catch ($err) {
+            Cannoli::Log::error("request " . $request_id . " " . $req{"method"} . " " . $req{"path"} . " failed: " . $err);
+            %res = Cannoli::Response::error_page(500, "Internal Server Error");
+        }
+    }
+    if ($res{"sent"} == 1 && $res{"status"} == 101) {
+        %res = Cannoli::Response::error_page(400, "Bad Request");
+    }
+    ::respond_res($server_ref, $h, $cid, $id, %res, $req{"method"} eq "HEAD" ? 1 : 0, $request_id);
+    my hash %end = core::gettimeofday();
+    my int $ms = ($end{"sec"} - $start{"sec"}) * 1000 + int(($end{"usec"} - $start{"usec"}) / 1000);
+    Cannoli::Log::request_timed(%req, %res, $ms);
+    my int $out_bytes = exists(%res, "_file_length") ? $res{"_file_length"} : core::byte_length(defined($res{"body"}) ? ("" . $res{"body"}) : "");
+    Cannoli::Server::sb_record($res{"status"} + 0, $out_bytes, $ms);
+    Cannoli::Server::record_request($ms);
+    if (defined($after) && defined($c)) {
+        try { Cannoli::Server::lib_after($after, $c, $ms); } catch ($ae) { Cannoli::Log::error("cannoli_after_request: " . $ae); }
+    }
+}
+
+func Cannoli_Http3_respond_res(scalar $server_ref, int $h, int $cid, int $id, hash %res, int $head_only, str $request_id) void {
+    Cannoli::Server::finish_headers($server_ref, %res, $request_id);
+    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
+    my int $status = $res{"status"} + 0;
+    if ($status < 200) { $status = 200; }
+    my int $no_body = ($head_only == 1 || $status == 204 || $status == 304) ? 1 : 0;
+    my str $file = exists(%res, "_file") ? ("" . $res{"_file"}) : "";
+    if (length($file) == 0 && Cannoli::Response::has_header(%res, "Content-Length") == 0 && $no_body == 0) {
+        Cannoli::Response::header(%res, "Content-Length", "" . core::byte_length($body));
+    }
+    ::respond($h, $cid, $id, $status, Cannoli::Http2::head_lines(%res), $body, $file,
+              exists(%res, "_file_offset") ? $res{"_file_offset"} : 0, exists(%res, "_file_length") ? $res{"_file_length"} : 0, $no_body);
+}

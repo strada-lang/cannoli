@@ -2,6 +2,9 @@
 /cannoli
 /cannoli.c
 /build/
+/vendor/
+/config.mk
+/config.log
 *.o
 *.so
 *.deps
