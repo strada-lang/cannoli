@@ -94,6 +94,12 @@ func Cannoli_Config_parse_file(str $filename) hash {
     my str $section = "";
     my int $i = 0;
     my int $len = scalar(@lines);
+    # Sections whose name has an argument ("[upstream api]",
+    # "[location /api/]", "[vhost example.com]", ...) are also kept as
+    # ordered blocks in $config{"_blocks"}: their keys may repeat
+    # (server = ..., allow = ...) and their order matters.
+    my array @blocks = ();
+    my scalar $block = undef;
 
     while ($i < $len) {
         my str $line = $lines[$i];
@@ -111,9 +117,21 @@ func Cannoli_Config_parse_file(str $filename) hash {
 
         # Section header [section]
         if (substr($line, 0, 1) eq "[") {
-            my int $end = index($line, "]");
+            # the last "]": a regex location may contain brackets
+            my int $end = rindex($line, "]");
             if ($end > 1) {
-                $section = substr($line, 1, $end - 1);
+                $section = ::trim(substr($line, 1, $end - 1));
+                $block = undef;
+                my int $sp = index($section, " ");
+                if ($sp > 0) {
+                    my hash %b = ();
+                    $b{"kind"} = lc(substr($section, 0, $sp));
+                    $b{"arg"} = ::trim(substr($section, $sp + 1, length($section) - $sp - 1));
+                    $b{"line"} = $i + 1;
+                    $b{"entries"} = [];
+                    push(@blocks, \%b);
+                    $block = \%b;
+                }
             }
             $i = $i + 1;
             next;
@@ -132,11 +150,23 @@ func Cannoli_Config_parse_file(str $filename) hash {
             }
 
             $config{$full_key} = $value;
+            if (defined($block)) {
+                push(@{$block->{"entries"}}, [lc($key), $value, $i + 1, $key]);
+            }
+        } elsif (defined($block)) {
+            # a line without "=" in a block: a bare directive ("deny all")
+            my int $ws = index($line, " ");
+            if ($ws > 0) {
+                push(@{$block->{"entries"}}, [lc(substr($line, 0, $ws)), ::strip_comment(::trim(substr($line, $ws + 1, length($line) - $ws - 1))), $i + 1]);
+            } else {
+                push(@{$block->{"entries"}}, [lc($line), "", $i + 1]);
+            }
         }
 
         $i = $i + 1;
     }
 
+    $config{"_blocks"} = \@blocks;
     return %config;
 }
 
@@ -305,7 +335,7 @@ func Cannoli_Config_validate(hash %config) scalar {
         push(@{$errors}, "ssl.min_version must be 1.2 or 1.3");
     }
 
-    foreach my str $key ("server.http", "server.keep_alive", "server.loop_workers", "server.request_id", "server.tokens", "app.library_prefixes", "server.body_in_memory", "ssl.enabled", "ssl.only", "fastcgi.enabled", "cgi.enabled", "admin.enabled", "static.listing") {
+    foreach my str $key ("server.http", "server.keep_alive", "server.loop_workers", "server.request_id", "server.tokens", "app.library_prefixes", "server.body_in_memory", "server.sendfile", "server.aio", "server.http2", "server.http2_cleartext", "ssl.enabled", "ssl.only", "fastcgi.enabled", "cgi.enabled", "admin.enabled", "static.listing") {
         ::validate_bool(%config, $errors, $key);
     }
 
@@ -368,6 +398,9 @@ func Cannoli_Config_validate(hash %config) scalar {
     if (length($admin_path) == 0 || substr($admin_path, 0, 1) ne "/") {
         push(@{$errors}, "admin.path must start with /");
     }
+    Cannoli::Edge::check(%config, $errors);
+    my str $lf = Cannoli::Config::get_str(%config, "log.format", "");
+    if (index($lf, "\n") >= 0) { push(@{$errors}, "log.format must be one line"); }
 
     return $errors;
 }
@@ -403,6 +436,8 @@ func Cannoli_Config_merge_args(hash %config, int $argc, array @argv) hash {
             $config{"server.keep_alive"} = "0";
         } elsif ($arg eq "--cgi") {
             $config{"cgi.enabled"} = "1";
+        } elsif ($arg eq "--http2") {
+            $config{"server.http2"} = "1";
         } elsif ($arg eq "--fastcgi") {
             $config{"fastcgi.enabled"} = "1";
         } elsif ($arg eq "--socket") {
@@ -473,6 +508,7 @@ func Cannoli_Config_dump(hash %config) void {
     my int $i = 0;
     while ($i < scalar(@k)) {
         my str $key = $k[$i];
+        if (substr($key, 0, 1) eq "_") { $i = $i + 1; next; }
         say("  " . $key . " = " . $config{$key});
         $i = $i + 1;
     }

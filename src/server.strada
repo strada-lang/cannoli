@@ -58,6 +58,7 @@ use Async::Loop;
 use Async::Task;
 
 my int $_g_housekeeping_next = 0;
+my int $_g_cache_sweep_next = 0;
 
 # Settings that may change on a SIGHUP reload (everything except the
 # listeners, process user, pid file and worker mode).
@@ -92,6 +93,19 @@ func Cannoli_Server_apply_settings(scalar $server_ref, hash %config) void {
     $server_ref->{"body_min_rate"} = Cannoli::Config::get_int(%config, "server.body_min_rate", 1024);
     # A response write fails after this many seconds without progress.
     $server_ref->{"write_timeout"} = Cannoli::Config::get_int(%config, "server.write_timeout", $server_ref->{"timeout"});
+    # static files over plain HTTP go out with sendfile(2) where there is one
+    $server_ref->{"sendfile"} = Cannoli::Config::get_bool(%config, "server.sendfile", 1);
+    # aio = on: loop workers read large static files on helper threads
+    $server_ref->{"aio"} = Cannoli::Config::get_bool(%config, "server.aio", 0);
+    # HTTP/2: over TLS (ALPN h2) and, if asked, cleartext with prior knowledge
+    $server_ref->{"http2"} = Cannoli::Config::get_bool(%config, "server.http2", 0);
+    $server_ref->{"http2_cleartext"} = Cannoli::Config::get_bool(%config, "server.http2_cleartext", 0);
+    if (($server_ref->{"http2"} == 1 || $server_ref->{"http2_cleartext"} == 1) && Cannoli::Http2::available() == 0) {
+        say("Warning: server.http2 is set, but this build has no HTTP/2 (rebuild with nghttp2)");
+        $server_ref->{"http2"} = 0;
+        $server_ref->{"http2_cleartext"} = 0;
+    }
+    Cannoli::TLS::set_http2($server_ref->{"http2"});
     # Seconds a stopping (shutdown) or retiring (SIGHUP) worker gets to
     # finish before SIGKILL.
     $server_ref->{"shutdown_timeout"} = Cannoli::Config::get_int(%config, "server.shutdown_timeout", 10);
@@ -135,6 +149,7 @@ func Cannoli_Server_apply_settings(scalar $server_ref, hash %config) void {
     $server_ref->{"ssl_min_version"} = Cannoli::Config::get_str(%config, "ssl.min_version", "1.2");
     $server_ref->{"ssl_ciphers"} = Cannoli::Config::get_str(%config, "ssl.ciphers", "");
     $server_ref->{"ssl_ciphersuites"} = Cannoli::Config::get_str(%config, "ssl.ciphersuites", "");
+    $server_ref->{"ssl_ocsp"} = Cannoli::Config::get_str(%config, "ssl.ocsp_response", "");
 }
 
 func Cannoli_Server_new(hash %config) scalar {
@@ -150,6 +165,8 @@ func Cannoli_Server_new(hash %config) scalar {
     # schedule; a library can use several to work through a job queue)
     $server{"tickers"} = Cannoli::Config::get_int(%config, "server.tickers", 1);
     $server{"ticker_pids"} = [];
+    $server{"stream_pids"} = [];
+    $server{"stream_listeners"} = [];
     # http = 0: no listening socket and no request workers, only the
     # tickers (a background-job server)
     $server{"http"} = Cannoli::Config::get_bool(%config, "server.http", 1);
@@ -399,12 +416,65 @@ func Cannoli_Server_new(hash %config) scalar {
         say("");
     }
 
+    # vhosts, locations, upstreams, streams ... (src/edge.strada)
+    my scalar $compiled = Cannoli::Edge::compile(%config);
+    if (scalar(@{$compiled->{"errors"}}) > 0) {
+        foreach my str $ce (@{$compiled->{"errors"}}) { say("  Error: " . $ce); }
+        $server{"library_failed"} = $server{"library_failed"} + 1;
+    }
+    $server{"edge"} = $compiled->{"edge"};
+    if (defined($server{"edge"})) {
+        $server{"library_failed"} = $server{"library_failed"} + Cannoli::Edge::preload($server{"edge"});
+        my int $no_listen = (Cannoli::Config::get_bool(%config, "cgi.enabled", 0) == 1 || Cannoli::CGI::detected() == 1) ? 1 : 0;
+        foreach my scalar $st (@{$server{"edge"}->{"streams"}}) {
+            if (!exists(%{$st}, "listen_addr") || $no_listen == 1) { next; }
+            my scalar $la = $st->{"listen_addr"};
+            if ($st->{"udp"} == 1) {
+                my int $ufd = Cannoli::Proxy::udp_socket("" . $la->{"host"}, $la->{"port"}, 1);
+                if ($ufd < 0) {
+                    say("  Error: stream " . $st->{"name"} . ": cannot listen on udp " . $st->{"listen"});
+                    $server{"library_failed"} = $server{"library_failed"} + 1;
+                    next;
+                }
+                push(@{$server{"stream_listeners"}}, {"udp_fd" => $ufd, "stream" => $st});
+                say("Stream " . $st->{"name"} . ": udp " . $st->{"listen"} . " -> " . $st->{"target"});
+                next;
+            }
+            my scalar $ls = core::socket_server_host("" . $la->{"host"}, $la->{"port"}, 128);
+            if (!defined($ls)) {
+                say("  Error: stream " . $st->{"name"} . ": cannot listen on " . $st->{"listen"});
+                $server{"library_failed"} = $server{"library_failed"} + 1;
+                next;
+            }
+            core::socket_set_nonblocking($ls, 1);
+            push(@{$server{"stream_listeners"}}, {"sock" => $ls, "stream" => $st});
+            say("Stream " . $st->{"name"} . ": " . $st->{"listen"} . " -> " . $st->{"target"});
+        }
+    }
+
     return \%server;
 }
 
 # Set the router for the server
 func Cannoli_Server_set_router(scalar $server_ref, scalar $router) void {
     $server_ref->{"router"} = $router;
+}
+
+# vhost certificates (SNI) and stapled OCSP responses for the TLS listener
+func Cannoli_Server_tls_extras(scalar $server_ref, scalar $ssl_server, scalar $edge, str $ocsp) str {
+    my array @vh = ();
+    if (defined($edge)) {
+        foreach my scalar $v (@{$edge->{"vhosts"}}) {
+            if (exists(%{$v}, "cert") && exists(%{$v}, "key")) {
+                my hash %e = ("names" => $v->{"names"}, "cert" => $v->{"cert"}, "key" => $v->{"key"});
+                if (exists(%{$v}, "ocsp_response")) { $e{"ocsp"} = $v->{"ocsp_response"}; }
+                push(@vh, \%e);
+            }
+        }
+    }
+    if (scalar(@vh) == 0 && length($ocsp) == 0) { return ""; }
+    return Cannoli::TLS::tls_extras($ssl_server, \@vh, defined($ocsp) ? $ocsp : "", $server_ref->{"ssl_min_version"},
+                                    $server_ref->{"ssl_ciphers"}, $server_ref->{"ssl_ciphersuites"});
 }
 
 # Create the SSL listening socket
@@ -436,6 +506,12 @@ func Cannoli_Server_create_ssl_socket(scalar $server_ref) scalar {
 
     if (!defined($ssl_server)) {
         say("Error: Could not create SSL server on port " . $ssl_port);
+        return undef;
+    }
+    my str $extras_err = ::tls_extras($server_ref, $ssl_server, $server_ref->{"edge"}, $server_ref->{"ssl_ocsp"});
+    if (length($extras_err) > 0) {
+        say("Error: TLS: " . $extras_err);
+        Cannoli::TLS::close_conn($ssl_server);
         return undef;
     }
 
@@ -877,8 +953,155 @@ func Cannoli_Server_file_chunk(str $path, int $offset, int $len) str {
 
 # Stream $length bytes of a file (static responses) in 256KB pieces, so a
 # large download never sits in memory whole. Returns 1 on success.
+__C__ {
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
+}
+
+# sendfile(2) as much of path[offset, offset+len) to fd as the socket takes
+# now: bytes sent, 0 = would block, -1 = error, -2 = not available here.
+func Cannoli_Server_sendfile_some(int $fd, str $path, int $offset, int $len) int {
+    my scalar $r = -2;
+    __C__ {
+#ifdef __linux__
+        char *p = strada_to_str(path);
+        int in = p ? open(p, O_RDONLY | O_CLOEXEC) : -1;
+        free(p);
+        int64_t total = -1;
+        int out = (int)strada_to_int(fd);
+        /* the socket may be in blocking mode (classic workers): send only
+         * what fits now, so a client that stops reading cannot pin us */
+        int fl = fcntl(out, F_GETFL, 0);
+        if (in >= 0 && fl >= 0 && !(fl & O_NONBLOCK)) fcntl(out, F_SETFL, fl | O_NONBLOCK);
+        if (in >= 0) {
+            off_t off = (off_t)strada_to_int(offset);
+            size_t left = (size_t)strada_to_int(len);
+            total = 0;
+            while (left > 0) {
+                ssize_t w = sendfile(out, in, &off, left > 1048576 ? 1048576 : left);
+                if (w > 0) { total += w; left -= (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (w == 0) break;           /* the file shrank */
+                total = total > 0 ? total : -1;
+                break;
+            }
+            close(in);
+        }
+        if (fl >= 0 && !(fl & O_NONBLOCK)) fcntl(out, F_SETFL, fl);
+        r = strada_new_int(total);
+#endif
+    }
+    return $r;
+}
+
+__C__ {
+#include <pthread.h>
+typedef struct { char *path; off_t off; size_t len; char *buf; ssize_t got; int wfd; } cannoli_aio_job;
+
+static void *cannoli_aio_run(void *arg) {
+    cannoli_aio_job *j = arg;
+    int fd = open(j->path, O_RDONLY | O_CLOEXEC);
+    j->got = -1;
+    if (fd >= 0) {
+        j->got = pread(fd, j->buf, j->len, j->off);
+        close(fd);
+    }
+    char one = 1;
+    ssize_t w = write(j->wfd, &one, 1);
+    (void)w;
+    return NULL;
+}
+}
+
+# Read up to $len bytes of $path at $offset on a helper thread, parking the
+# green task until it is done (server.aio, loop workers: a slow disk does
+# not stall the loop's other connections). Outside a task: a plain read.
+func Cannoli_Server_aio_chunk(str $path, int $offset, int $len) str {
+    my scalar $rfd = -1;
+    my scalar $job = 0;
+    __C__ {
+        int p[2];
+        cannoli_aio_job *j = calloc(1, sizeof(cannoli_aio_job));
+        size_t n = (size_t)strada_to_int(len);
+        if (j && n > 0 && pipe(p) == 0) {
+            j->path = strada_to_str(path);
+            j->off = (off_t)strada_to_int(offset);
+            j->len = n;
+            j->buf = malloc(n);
+            j->wfd = p[1];
+            fcntl(p[0], F_SETFD, FD_CLOEXEC);
+            fcntl(p[1], F_SETFD, FD_CLOEXEC);
+            pthread_t t;
+            pthread_attr_t at;
+            pthread_attr_init(&at);
+            pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+            if (j->buf && pthread_create(&t, &at, cannoli_aio_run, j) == 0) {
+                rfd = strada_new_int(p[0]);
+                job = strada_new_int((int64_t)(intptr_t)j);
+            } else {
+                close(p[0]); close(p[1]); free(j->buf); free(j->path); free(j);
+            }
+            pthread_attr_destroy(&at);
+        } else {
+            free(j);
+        }
+    }
+    if ($rfd < 0) { return ::file_chunk($path, $offset, $len); }
+    if (core::coro_yield_io($rfd, "r", 60000) <= 0) {
+        # not in a task (or a timeout): wait for the thread here
+        my scalar $pp = {"fd" => $rfd, "events" => 1};
+        core::poll([$pp], 60000);
+    }
+    my scalar $out = "";
+    __C__ {
+        cannoli_aio_job *jd = (cannoli_aio_job *)(intptr_t)strada_to_int(job);
+        char cb;
+        ssize_t rr = read((int)strada_to_int(rfd), &cb, 1);
+        if (rr == 1) {
+            if (jd->got > 0) { strada_decref(out); out = strada_new_str_len(jd->buf, (size_t)jd->got); }
+            close((int)strada_to_int(rfd));
+            close(jd->wfd);
+            free(jd->buf); free(jd->path); free(jd);
+        }
+        /* r != 1: the thread is still running after 60s; leave the job to it */
+    }
+    return "" . $out;
+}
+
 func Cannoli_Server_send_file_range(scalar $server_ref, scalar $conn, str $path, int $offset, int $length) int {
     my int $sent = 0;
+    if ($server_ref->{"aio"} == 1 && $server_ref->{"loop_mode"} == 1) {
+        # threaded reads, so the loop keeps serving while the disk works
+        while ($sent < $length) {
+            my int $want = $length - $sent;
+            if ($want > 262144) { $want = 262144; }
+            my str $piece = ::aio_chunk($path, $offset + $sent, $want);
+            my int $got = core::byte_length($piece);
+            if ($got == 0) { return 0; }
+            if (::conn_send($server_ref, $conn, $piece) == 0) { return 0; }
+            $sent = $sent + $got;
+            ::touch();
+        }
+        return 1;
+    }
+    if ($conn->{"tls"} == 0 && $server_ref->{"sendfile"} == 1) {
+        # zero-copy from the page cache to the socket (Linux), bounded by
+        # write_timeout without progress like every other write
+        my int $idle_ms = $server_ref->{"write_timeout"} * 1000;
+        my int $deadline = core::mono_ms() + $idle_ms;
+        while ($sent < $length) {
+            my int $n = ::sendfile_some($conn->{"fd"}, $path, $offset + $sent, $length - $sent);
+            if ($n == -2) { last; }              # not available: copy below
+            if ($n < 0) { return 0; }
+            if ($n > 0) { $sent = $sent + $n; $deadline = core::mono_ms() + $idle_ms; ::touch(); next; }
+            my int $left = $deadline - core::mono_ms();
+            if ($left <= 0) { return 0; }
+            ::wait_fd($conn->{"fd"}, "w", $left);
+        }
+        if ($sent >= $length) { return 1; }
+    }
     while ($sent < $length) {
         my int $want = $length - $sent;
         if ($want > 262144) { $want = 262144; }
@@ -962,6 +1185,7 @@ func Cannoli_Server_accept_tls(scalar $server_ref, scalar $ssl_server) scalar {
 
 __C__ {
 #include <sys/mman.h>
+#include <openssl/evp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -1322,6 +1546,185 @@ func Cannoli_Server_sb_count_peek(str $key) int {
         if (e) n = strada_new_int(__atomic_load_n(&e->count, __ATOMIC_ACQUIRE));
     }
     return $n;
+}
+
+
+# ---- shared state for the edge pipeline and upstreams (scoreboard) ----
+#
+# Leaky bucket (limit_req): $key's entry keeps "last ms << 20 | excess" in
+# one 64-bit word (excess in thousandths of a request), updated with a
+# compare-and-swap loop. Returns 0 = pass, -1 = over the burst, N = pass
+# after N ms. nginx's algorithm: excess = old - rate * elapsed + 1000.
+func Cannoli_Server_sb_leaky(str $key, int $rate_per_min, int $burst) int {
+    my scalar $r = 0;
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 1);
+        free(k);
+        int64_t out = 0;
+        if (e) {
+            int64_t rate_milli = strada_to_int(rate_per_min) * 1000 / 60;   /* milli-requests per second */
+            if (rate_milli < 1) rate_milli = 1;
+            int64_t burst_m = strada_to_int(burst) * 1000;
+            if (burst_m > 1000000) burst_m = 1000000;
+            for (int tries = 0; tries < 64; tries++) {
+                int64_t now = csb_mono();
+                int64_t old = __atomic_load_n(&e->window, __ATOMIC_ACQUIRE);
+                int64_t nw;
+                if (old == 0) {
+                    nw = (now << 20) | 0;
+                    out = 0;
+                } else {
+                    int64_t last = old >> 20, excess = old & 0xFFFFF;
+                    int64_t ms = now - last;
+                    if (ms < 0) ms = 0;
+                    int64_t ex = excess - rate_milli * ms / 1000 + 1000;
+                    if (ex < 0) ex = 0;
+                    if (ex > burst_m) { out = -1; break; }
+                    nw = (now << 20) | (ex & 0xFFFFF);
+                    out = ex * 1000 / rate_milli;
+                    if (ex <= 1000 && excess == 0) out = 0;
+                }
+                if (__atomic_compare_exchange_n(&e->window, &old, nw, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+            }
+        }
+        r = strada_new_int(out);
+    }
+    return $r;
+}
+
+# An atomic counter (round robin position): returns the value before +1.
+func Cannoli_Server_sb_counter(str $key) int {
+    my scalar $r = 0;
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 1);
+        free(k);
+        r = strada_new_int(e ? (int64_t)(uint32_t)__atomic_fetch_add(&e->count, 1, __ATOMIC_RELAXED) : 0);
+    }
+    return $r;
+}
+
+# Upstream peers: passive failures (count, down-until in window), open
+# connections (conns); active health in a second entry "hc|key"
+# (count = failed checks in a row, conns = passed checks in a row,
+# window = 1 while marked down).
+func Cannoli_Server_sb_peer_usable(str $key) int {
+    my scalar $r = 1;
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 0);
+        size_t kl = strlen(k);
+        char *hk = malloc(kl + 4);
+        memcpy(hk, "hc|", 3); memcpy(hk + 3, k, kl + 1);
+        csb_ip *h = csb_ip_entry(hk, 0);
+        free(hk); free(k);
+        int ok = 1;
+        if (e && __atomic_load_n(&e->window, __ATOMIC_ACQUIRE) > csb_mono()) ok = 0;
+        if (h && __atomic_load_n(&h->window, __ATOMIC_ACQUIRE) == 1) ok = 0;
+        r = strada_new_int(ok);
+    }
+    return $r;
+}
+
+func Cannoli_Server_sb_peer_conns(str $key) int {
+    my scalar $r = 0;
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 0);
+        free(k);
+        r = strada_new_int(e ? __atomic_load_n(&e->conns, __ATOMIC_RELAXED) : 0);
+    }
+    return $r;
+}
+
+func Cannoli_Server_sb_peer_conn(str $key, int $delta) void {
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 1);
+        free(k);
+        if (e) __atomic_add_fetch(&e->conns, (int32_t)strada_to_int(delta), __ATOMIC_RELAXED);
+    }
+}
+
+func Cannoli_Server_sb_peer_ok(str $key) void {
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 0);
+        free(k);
+        if (e) __atomic_store_n(&e->count, 0, __ATOMIC_RELAXED);
+    }
+}
+
+# A failure: after max_fails of them in a row the peer is skipped for
+# fail_timeout (and gets one more chance after it).
+func Cannoli_Server_sb_peer_fail(str $key, int $max_fails, int $fail_ms) void {
+    __C__ {
+        char *k = strada_to_str(key);
+        csb_ip *e = csb_ip_entry(k, 1);
+        free(k);
+        if (e) {
+            int32_t n = __atomic_add_fetch(&e->count, 1, __ATOMIC_ACQ_REL);
+            int64_t mf = strada_to_int(max_fails);
+            if (mf > 0 && n >= mf) {
+                __atomic_store_n(&e->window, csb_mono() + strada_to_int(fail_ms), __ATOMIC_RELEASE);
+                __atomic_store_n(&e->count, 0, __ATOMIC_RELAXED);
+            }
+        }
+    }
+}
+
+func Cannoli_Server_sb_peer_health(str $key, int $ok, int $fails, int $passes) void {
+    __C__ {
+        char *k = strada_to_str(key);
+        size_t kl = strlen(k);
+        char *hk = malloc(kl + 4);
+        memcpy(hk, "hc|", 3); memcpy(hk + 3, k, kl + 1);
+        csb_ip *h = csb_ip_entry(hk, 1);
+        free(hk); free(k);
+        if (h) {
+            if (strada_to_int(ok)) {
+                __atomic_store_n(&h->count, 0, __ATOMIC_RELAXED);
+                int32_t p = __atomic_add_fetch(&h->conns, 1, __ATOMIC_RELAXED);
+                if (p >= strada_to_int(passes)) __atomic_store_n(&h->window, 0, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&h->conns, 0, __ATOMIC_RELAXED);
+                int32_t f = __atomic_add_fetch(&h->count, 1, __ATOMIC_RELAXED);
+                if (f >= strada_to_int(fails)) __atomic_store_n(&h->window, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+func Cannoli_Server_str_hash(str $s) int {
+    my scalar $r = 0;
+    __C__ {
+        char *p = strada_to_str(s);
+        r = strada_new_int((int64_t)(csb_hash(p ? p : "") & 0x7fffffff));
+        free(p);
+    }
+    return $r;
+}
+
+func Cannoli_Server_hex_digest(str $s) str {
+    my scalar $out = "";
+    __C__ {
+        unsigned char md[32]; unsigned int ml = 0;
+        size_t n = 0;
+        const char *d = "";
+        if (s && !STRADA_IS_TAGGED_INT(s) && s->type == STRADA_STR && s->value.pv) { d = s->value.pv; n = STRADA_STR_BYTELEN(s); }
+        EVP_Digest(d, n, md, &ml, EVP_sha256(), NULL);
+        char hex[65];
+        for (unsigned int i = 0; i < ml && i < 32; i++) snprintf(hex + i * 2, 3, "%02x", md[i]);
+        hex[64] = 0;
+        strada_decref(out);
+        out = strada_new_str(hex);
+    }
+    return $out;
+}
+
+func Cannoli_Server_in_loop_worker(scalar $server_ref) int {
+    return (defined($server_ref) && $server_ref->{"loop_mode"} == 1) ? 1 : 0;
 }
 
 func Cannoli_Server_sb_count_reset(str $key) void {
@@ -1876,6 +2279,20 @@ func Cannoli_Server_read_request(scalar $server_ref, scalar $conn, str $buffer) 
         $buffer = $first;
     }
 
+    # HTTP/2 with prior knowledge (h2c) on the plain port: the client's
+    # connection preface instead of a request line.
+    if ($conn->{"requests"} == 0 && $conn->{"tls"} == 0 && $server_ref->{"http2_cleartext"} == 1 && substr($buffer, 0, 3) eq "PRI") {
+        my int $pre_deadline = core::mono_ms() + $server_ref->{"header_timeout"} * 1000;
+        while (core::byte_length($buffer) < 24) {
+            my str $pm = ::conn_recv($server_ref, $conn, $pre_deadline);
+            if (core::byte_length($pm) == 0) { return undef; }
+            $buffer = $buffer . $pm;
+        }
+        if (core::byte_substr($buffer, 0, 24) eq "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+            return {"h2" => $buffer};
+        }
+    }
+
     # The whole header block must arrive within header_timeout of its first byte.
     my int $header_deadline = core::mono_ms() + $server_ref->{"header_timeout"} * 1000;
 
@@ -2218,6 +2635,16 @@ func Cannoli_Server_housekeeping(scalar $server_ref) void {
     if ($now < $_g_housekeeping_next) { return; }
     $_g_housekeeping_next = $now + 10000;
     try { Cannoli::Log::check_rotation(); } catch ($hk_err) { Cannoli::Log::error("log rotation: " . $hk_err); }
+    if ($now >= $_g_cache_sweep_next) {
+        $_g_cache_sweep_next = $now + 60000;
+        try { Cannoli::Proxy::cache_sweep($server_ref->{"edge"}); } catch ($cs_err) { Cannoli::Log::error("cache sweep: " . $cs_err); }
+    }
+}
+
+# Active upstream health checks (the master, every second; each upstream
+# on its own interval).
+func Cannoli_Server_health_checks(scalar $server_ref) void {
+    try { Cannoli::Proxy::health_tick($server_ref->{"edge"}); } catch ($hc_err) { Cannoli::Log::error("health check: " . $hc_err); }
 }
 
 # Send an error response for a request that could not be read, then close
@@ -2251,8 +2678,8 @@ func Cannoli_Server_send_read_error(scalar $server_ref, scalar $conn, scalar $re
     # In the access log like any other response (no request line was
     # parsed, so the reason stands in for it) and counted in the metrics.
     my int $rej_status = $err_res{"status"} + 0;
-    Cannoli::Log::access($conn->{"peer"}, "-", $err, "-", $rej_status,
-        core::byte_length(defined($err_res{"body"}) ? ("" . $err_res{"body"}) : ""), "", "", 0);
+    my hash %rej_req = ("method" => "-", "path" => $err, "uri" => $err, "http_version" => "-", "remote_addr" => $conn->{"peer"}, "headers" => {});
+    Cannoli::Log::request_timed(%rej_req, %err_res, 0);
     Cannoli::Log::warn("rejected request from " . $conn->{"peer"} . ": " . $err . " (" . $rej_status . ")");
     ::sb_record($rej_status, 0, 0);
 }
@@ -2298,6 +2725,25 @@ func Cannoli_Server_dispatch(scalar $server_ref, scalar $req_ref) scalar {
             }
             $handled = 1;
         }
+    }
+
+    # The configured pipeline (vhosts, locations, access rules, proxying,
+    # ...: src/edge.strada). It answers, or lets the request through
+    # (possibly rewritten) to the libraries and the router below.
+    my scalar $edge = $server_ref->{"edge"};
+    if ($handled == 0 && defined($edge)) {
+        my scalar $ectx = Cannoli::Edge::ctx($edge, \%req);
+        $req_ref->{"_edge_ctx"} = $ectx;
+        my scalar $er = Cannoli::Edge::handle($server_ref, $edge, \%req, $ectx);
+        if (defined($er)) {
+            my hash %eres = %{$er->{"res"}};
+            %eres = Cannoli::Edge::finish($ectx, %eres);
+            $er->{"res"} = \%eres;
+            if (!exists(%{$er}, "c")) { $er->{"c"} = undef; }
+            if (!exists(%{$er}, "after")) { $er->{"after"} = undef; }
+            return $er;
+        }
+        $path = $req{"path"};
     }
 
     # Prefix-based library routes (library./prefix = path.so)
@@ -2367,8 +2813,34 @@ func Cannoli_Server_dispatch(scalar $server_ref, scalar $req_ref) scalar {
     if ($handled == 0) {
         %res = Cannoli::Response::not_found();
     }
+    if (exists(%{$req_ref}, "_edge_ctx")) {
+        %res = Cannoli::Edge::finish($req_ref->{"_edge_ctx"}, %res);
+    }
 
     return {"res" => \%res, "c" => $c, "after" => $after_func};
+}
+
+# A location's library (Cannoli::Edge): call it like a mounted library,
+# with path_info relative to $prefix.
+func Cannoli_Server_dispatch_library(scalar $server_ref, scalar $req_ref, scalar $fn, str $prefix) scalar {
+    my hash %req = %{$req_ref};
+    my str $path = "" . $req{"path"};
+    my str $pi = $path;
+    if (length($prefix) > 0 && index($path, $prefix) == 0) {
+        $pi = substr($path, length($prefix), length($path) - length($prefix));
+        if (length($pi) == 0 || substr($pi, 0, 1) ne "/") { $pi = "/" . $pi; }
+    }
+    $req{"path_info"} = $pi;
+    my scalar $c = Cannoli::new(%req);
+    my scalar $result = ::lib_dispatch($fn, $c);
+    my str $body = defined($result) ? ("" . $result) : "";
+    my hash %res = ();
+    if (core::byte_length($body) > 0) {
+        %res = ::library_response($server_ref, $c, $body, $req{"method"});
+    } else {
+        %res = Cannoli::Response::not_found();
+    }
+    return {"res" => \%res, "c" => $c, "after" => undef};
 }
 
 # 1 if a connection is waiting to be accepted on one of the listeners.
@@ -2402,7 +2874,12 @@ func Cannoli_Server_handle_connection(scalar $server_ref, scalar $conn) void {
     }
     ::sb_active(1);
     try {
-        ::serve_connection($server_ref, $conn);
+        if ($conn->{"tls"} == 1 && $server_ref->{"http2"} == 1 && Cannoli::TLS::alpn($conn->{"ssl"}) eq "h2") {
+            Cannoli::Http2::serve($server_ref, $conn, "");
+            ::conn_close($server_ref, $conn);
+        } else {
+            ::serve_connection($server_ref, $conn);
+        }
     } catch ($serve_err) {
         ::sb_active(-1);
         if ($counted == 1) { ::sb_conn_leave($peer); }
@@ -2423,6 +2900,10 @@ func Cannoli_Server_serve_connection(scalar $server_ref, scalar $conn) void {
         if (exists(%{$read_result}, "error")) {
             ::send_read_error($server_ref, $conn, $read_result);
             return;
+        }
+        if (exists(%{$read_result}, "h2")) {
+            Cannoli::Http2::serve($server_ref, $conn, "" . $read_result->{"h2"});
+            last;
         }
 
         $buffer = $read_result->{"buffer"};
@@ -2963,6 +3444,64 @@ func Cannoli_Server_is_ticker(scalar $server_ref, int $pid) int {
     return 0;
 }
 
+func Cannoli_Server_is_streamer(scalar $server_ref, int $pid) int {
+    foreach my int $p (@{$server_ref->{"stream_pids"}}) { if ($p == $pid) { return 1; } }
+    return 0;
+}
+
+# The TCP stream proxy ([stream NAME] sections) runs in a process of its
+# own, an event loop with one acceptor per listener; the listeners were
+# bound before the privilege drop.
+func Cannoli_Server_spawn_streamer(scalar $server_ref) void {
+    my scalar $edge = $server_ref->{"edge"};
+    if (!defined($edge) || scalar(@{$server_ref->{"stream_listeners"}}) == 0) { return; }
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        core::setproctitle("cannoli [stream]");
+        core::signal("TERM", \&Cannoli_Server_worker_handle_term);
+        core::signal("INT", "IGNORE");
+        core::signal("HUP", "IGNORE");
+        ::sb_claim();
+        my int $parent = core::getppid();
+        my scalar $loop = Async::Loop::new();
+        $loop->spawn(fn () {
+            while (1) {
+                Async::Task::sleep(1000);
+                if (core::getppid() != $parent || $_g_exit_requested == 1) { ::worker_exit(); }
+            }
+        });
+        foreach my scalar $sl (@{$server_ref->{"stream_listeners"}}) {
+            my scalar $stream = $sl->{"stream"};
+            if (exists(%{$sl}, "udp_fd")) {
+                my int $lfd = $sl->{"udp_fd"};
+                $loop->spawn(fn () {
+                    try { Cannoli::Proxy::udp_serve($loop, $edge, $stream, $lfd); }
+                    catch ($ue) { Cannoli::Log::error("stream " . $stream->{"name"} . " (udp): " . $ue); }
+                });
+                next;
+            }
+            my scalar $lsock = $sl->{"sock"};
+            $loop->spawn(fn () {
+                while (1) {
+                    my scalar $client = Async::Task::accept($lsock, 1000);
+                    if (!defined($client)) { next; }
+                    $loop->spawn(fn () {
+                        try { Cannoli::Proxy::stream_conn($edge, $stream, $client); }
+                        catch ($se) { Cannoli::Log::error("stream " . $stream->{"name"} . ": " . $se); core::socket_close($client); }
+                    });
+                }
+            });
+        }
+        $loop->run();
+        ::worker_exit();
+    } elsif ($pid > 0) {
+        push(@{$server_ref->{"stream_pids"}}, $pid);
+        push(@{$server_ref->{"worker_pids"}}, $pid);
+        $server_ref->{"spawn_times"}->{"" . $pid} = core::mono_ms();
+        say("Spawned stream proxy with PID " . $pid);
+    }
+}
+
 func Cannoli_Server_spawn_tickers(scalar $server_ref) void {
     my int $n = $server_ref->{"tickers"};
     if ($n < 1) { $n = 1; }
@@ -3113,6 +3652,12 @@ func Cannoli_Server_forget_child(scalar $server_ref, int $pid) void {
         if ($p != $pid) { push(@tickers, $p); }
     }
     $server_ref->{"ticker_pids"} = \@tickers;
+
+    my array @streamers = ();
+    foreach my int $p (@{$server_ref->{"stream_pids"}}) {
+        if ($p != $pid) { push(@streamers, $p); }
+    }
+    $server_ref->{"stream_pids"} = \@streamers;
 }
 
 # waitpid returns status rather than PID in Strada, so check liveness after
@@ -3187,6 +3732,23 @@ func Cannoli_Server_reload_config(scalar $server_ref) int {
         }
     }
 
+    my scalar $recompiled = Cannoli::Edge::compile(%cfg);
+    if (scalar(@{$recompiled->{"errors"}}) > 0) {
+        Cannoli::Log::error("reload: invalid configuration, keeping the running one: " . join("; ", @{$recompiled->{"errors"}}));
+        return 0;
+    }
+    if (defined($recompiled->{"edge"}) && Cannoli::Edge::preload($recompiled->{"edge"}) > 0) {
+        Cannoli::Log::error("reload: a location library did not load, keeping the running configuration");
+        return 0;
+    }
+    if (defined($server_ref->{"ssl_server"})) {
+        my str $x_err = ::tls_extras($server_ref, $server_ref->{"ssl_server"}, $recompiled->{"edge"}, Cannoli::Config::get_str(%cfg, "ssl.ocsp_response", ""));
+        if (length($x_err) > 0) {
+            Cannoli::Log::error("reload: TLS certificates for vhosts failed, keeping the running ones: " . $x_err);
+            return 0;
+        }
+    }
+    $server_ref->{"edge"} = $recompiled->{"edge"};
     ::apply_settings($server_ref, %cfg);
     $server_ref->{"config"} = \%cfg;
     Cannoli::Log::init(%cfg);
@@ -3208,6 +3770,7 @@ func Cannoli_Server_rotate_workers(scalar $server_ref) void {
         ::spawn_workers($server_ref);
     }
     ::spawn_tickers($server_ref);
+    ::spawn_streamer($server_ref);
 
     my scalar $retiring = $server_ref->{"retiring_pids"};
     my int $kill_at = core::mono_ms() + $server_ref->{"shutdown_timeout"} * 1000;
@@ -3343,6 +3906,7 @@ func Cannoli_Server_master_loop(scalar $server_ref) void {
                 core::kill($stuck_pid, 9);
             }
             ::housekeeping($server_ref);
+            ::health_checks($server_ref);
         }
 
         # Poll known children so SIGHUP remains responsive even when signal()
@@ -3351,6 +3915,7 @@ func Cannoli_Server_master_loop(scalar $server_ref) void {
 
         if ($pid > 0 && $server_ref->{"running"} == 1) {
             my int $was_ticker = ::is_ticker($server_ref, $pid);
+            my int $was_streamer = ::is_streamer($server_ref, $pid);
             ::forget_child($server_ref, $pid);
             ::sb_release($pid);
 
@@ -3395,6 +3960,11 @@ func Cannoli_Server_master_loop(scalar $server_ref) void {
 
             if ($was_ticker == 1) {
                 ::spawn_ticker($server_ref);
+                core::usleep(100000);
+                next;
+            }
+            if ($was_streamer == 1) {
+                ::spawn_streamer($server_ref);
                 core::usleep(100000);
                 next;
             }
@@ -3550,6 +4120,7 @@ func Cannoli_Server_run(scalar $server_ref) int {
         core::setproctitle("cannoli [master]");
         say("No HTTP (server.http = 0): starting " . $server_ref->{"tickers"} . " ticker(s)");
         ::spawn_tickers($server_ref);
+    ::spawn_streamer($server_ref);
         ::sd_notify("READY=1\nMAINPID=" . core::getpid());
         ::master_loop($server_ref);
         return 0;
@@ -3601,6 +4172,7 @@ func Cannoli_Server_run(scalar $server_ref) int {
     # Spawn workers (and the ticker, if a library wants one)
     ::spawn_workers($server_ref);
     ::spawn_tickers($server_ref);
+    ::spawn_streamer($server_ref);
     ::sd_notify("READY=1\nMAINPID=" . core::getpid() . "\nSTATUS=" . $server_ref->{"num_workers"} . " workers");
 
     # Run master loop

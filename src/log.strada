@@ -56,7 +56,10 @@ func Cannoli_Log_parse_size(str $raw) int {
 }
 
 # Initialize logging
+my str $g_access_format = "";   # [log] format = '...' (nginx log_format variables)
+
 func Cannoli_Log_init(hash %config) void {
+    $g_access_format = Cannoli::Config::get_str(%config, "log.format", "");
     $g_error_log_file = Cannoli::Config::get_str(%config, "log.error_file", "");
     $g_access_log_file = Cannoli::Config::get_str(%config, "log.access_file", "");
     my str $level_str = lc(trim(Cannoli::Config::get_str(%config, "log.level", "info")));
@@ -318,6 +321,12 @@ func Cannoli_Log_access(str $remote_ip, str $method, str $path, str $protocol, i
 
 # Convenience function for logging a request with timing
 func Cannoli_Log_request_timed(hash %req, hash %res, int $time_ms) void {
+    if (length($g_access_format) > 0) {
+        my scalar $ectx = exists(%req, "_edge_ctx") ? $req{"_edge_ctx"} : undef;
+        my scalar $edge = defined($ectx) ? $ectx->{"edge"} : undef;
+        ::access_line(Cannoli::Edge::log_line($g_access_format, $edge, %req, %res, $time_ms, $ectx));
+        return;
+    }
     my str $remote_ip = "127.0.0.1";
     if (exists(%req, "remote_addr") && defined($req{"remote_addr"}) && length($req{"remote_addr"}) > 0) {
         $remote_ip = $req{"remote_addr"};
@@ -336,6 +345,20 @@ func Cannoli_Log_request_timed(hash %req, hash %res, int $time_ms) void {
     my str $user_agent = Cannoli::Request::get_header(%req, "User-Agent");
 
     ::access($remote_ip, $method, $path, $protocol, $status, $size, $referer, $user_agent, $time_ms);
+}
+
+# One access-log line, already formatted
+func Cannoli_Log_access_line(str $line) void {
+    if (length($g_access_log_file) > 0) {
+        my scalar $fh = core::open($g_access_log_file, "a");
+        if (defined($fh)) {
+            core::fwrite($fh, $line . "\n");
+            core::close($fh);
+        }
+    }
+    if ($g_log_to_stdout == 1 || $g_log_level >= 4) {
+        say($line);
+    }
 }
 
 # Convenience function for logging a Cannoli::Log::request(backwards compatible, 0ms timing)

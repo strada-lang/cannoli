@@ -104,11 +104,24 @@ func read_wait(int $conn, int $max, int $timeout_ms = 30000) str {
 __C__ {
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/ocsp.h>
+#include <strings.h>
 typedef struct { int socket_fd; SSL *ssl; SSL_CTX *ctx; } cannoli_ssl_head;
+
+static int cannoli_h2_on = 0;
 
 static int cannoli_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                                const unsigned char *in, unsigned int inlen, void *arg) {
     (void)ssl; (void)arg;
+    if (cannoli_h2_on) {
+        static const unsigned char h2protos[] = "\x02h2\x08http/1.1";
+        unsigned char *s2 = NULL;
+        unsigned char s2l = 0;
+        if (SSL_select_next_proto(&s2, &s2l, h2protos, sizeof(h2protos) - 1, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
+            *out = s2; *outlen = s2l;
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
     static const unsigned char protos[] = "\x08http/1.1";
     unsigned char *sel = NULL;
     unsigned char sel_len = 0;
@@ -127,6 +140,112 @@ static void cannoli_ssl_errstr(char *buf, size_t n, const char *what) {
     if (e) ERR_error_string_n(e, eb, sizeof(eb));
     snprintf(buf, n, "%s%s%s", what, eb[0] ? ": " : "", eb);
     ERR_clear_error();
+}
+
+/* ---- SNI (one certificate per vhost) and OCSP stapling ----
+ * The listener's context answers the handshake; a servername callback
+ * switches the connection to the vhost's context when the client asks for
+ * one of its names. Each context may carry a stapled OCSP response, read
+ * from a DER file (refreshed on every configure / SIGHUP). */
+#define CANNOLI_SNI_MAX 128
+typedef struct { char *name; SSL_CTX *ctx; } cannoli_sni_name;
+static cannoli_sni_name cannoli_sni[CANNOLI_SNI_MAX];
+static int cannoli_sni_n = 0;
+typedef struct { SSL_CTX *ctx; unsigned char *der; long len; int gen; } cannoli_ocsp_entry;
+static cannoli_ocsp_entry cannoli_ocsp[CANNOLI_SNI_MAX + 1];
+static int cannoli_ocsp_n = 0;
+static int cannoli_ocsp_gen = 0;
+/* Keep only the entries made by this generation (the rest belong to
+ * contexts a reload replaced), or drop this generation's (it failed). */
+static void cannoli_ocsp_prune(int keep_current) {
+    int j = 0;
+    for (int i = 0; i < cannoli_ocsp_n; i++) {
+        int current = cannoli_ocsp[i].gen == cannoli_ocsp_gen;
+        if (current == keep_current) { cannoli_ocsp[j++] = cannoli_ocsp[i]; }
+        else { free(cannoli_ocsp[i].der); }
+    }
+    cannoli_ocsp_n = j;
+}
+
+static int cannoli_name_match(const char *pat, const char *host) {
+    if (strcasecmp(pat, host) == 0) return 1;
+    if (pat[0] == '*' && pat[1] == '.') {
+        size_t pl = strlen(pat + 1), hl = strlen(host);
+        return hl > pl && strcasecmp(host + hl - pl, pat + 1) == 0;
+    }
+    if (pat[0] == '.') {
+        size_t pl = strlen(pat), hl = strlen(host);
+        if (strcasecmp(pat + 1, host) == 0) return 1;
+        return hl > pl && strcasecmp(host + hl - pl, pat) == 0;
+    }
+    return 0;
+}
+
+static int cannoli_sni_cb(SSL *ssl, int *al, void *arg) {
+    (void)al; (void)arg;
+    const char *host = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (!host) return SSL_TLSEXT_ERR_OK;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < cannoli_sni_n; i++) {
+            int exact = strcasecmp(cannoli_sni[i].name, host) == 0;
+            if ((pass == 0 && exact) || (pass == 1 && cannoli_name_match(cannoli_sni[i].name, host))) {
+                SSL_set_SSL_CTX(ssl, cannoli_sni[i].ctx);
+                return SSL_TLSEXT_ERR_OK;
+            }
+        }
+    }
+    return SSL_TLSEXT_ERR_OK;   /* the default certificate */
+}
+
+static int cannoli_ocsp_cb(SSL *ssl, void *arg) {
+    (void)arg;
+    SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+    for (int i = 0; i < cannoli_ocsp_n; i++) {
+        if (cannoli_ocsp[i].ctx == ctx && cannoli_ocsp[i].der && cannoli_ocsp[i].len > 0) {
+            unsigned char *copy = OPENSSL_malloc((size_t)cannoli_ocsp[i].len);
+            if (!copy) return SSL_TLSEXT_ERR_NOACK;
+            memcpy(copy, cannoli_ocsp[i].der, (size_t)cannoli_ocsp[i].len);
+            SSL_set_tlsext_status_ocsp_resp(ssl, copy, cannoli_ocsp[i].len);
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+/* Remember ctx's stapled response (path "" = none). 0 on a read error. */
+static int cannoli_ocsp_set(SSL_CTX *ctx, const char *path) {
+    int slot = -1;
+    for (int i = 0; i < cannoli_ocsp_n; i++) if (cannoli_ocsp[i].ctx == ctx) slot = i;
+    if (slot < 0) {
+        if (cannoli_ocsp_n > CANNOLI_SNI_MAX) return 0;
+        slot = cannoli_ocsp_n++;
+        cannoli_ocsp[slot].ctx = ctx;
+        cannoli_ocsp[slot].der = NULL;
+        cannoli_ocsp[slot].len = 0;
+    }
+    cannoli_ocsp[slot].gen = cannoli_ocsp_gen;
+    free(cannoli_ocsp[slot].der);
+    cannoli_ocsp[slot].der = NULL;
+    cannoli_ocsp[slot].len = 0;
+    if (!path || !*path) return 1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 1048576) { fclose(f); return 0; }
+    unsigned char *buf = malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return 0; }
+    fclose(f);
+    /* must parse as an OCSP response */
+    const unsigned char *pp = buf;
+    OCSP_RESPONSE *r = d2i_OCSP_RESPONSE(NULL, &pp, n);
+    if (!r) { free(buf); return 0; }
+    OCSP_RESPONSE_free(r);
+    cannoli_ocsp[slot].der = buf;
+    cannoli_ocsp[slot].len = n;
+    SSL_CTX_set_tlsext_status_cb(ctx, cannoli_ocsp_cb);
+    return 1;
 }
 
 /* Load chain + key into ctx; on failure ctx is left as it was when the
@@ -188,6 +307,140 @@ func configure(int $server, str $cert, str $key, str $min_version, str $ciphers,
         err = strada_new_str(msg);
     }
     return $err;
+}
+
+# Per-vhost certificates (SNI) and OCSP stapling, on the listener that
+# configure() set up. $vhosts: [{names => [...], cert, key, ocsp}]; $ocsp:
+# the listener's own stapled response ("" = none). Returns "" or an error;
+# on an error nothing changes. Called again on SIGHUP.
+func tls_extras(int $server, scalar $vhosts, str $ocsp, str $min_version, str $ciphers, str $suites) str {
+    my int $expect_fd = ssl::fd($server);
+    my str $err = "";
+    # build the new contexts first; swap them in only if all of them load
+    __C__ { cannoli_ocsp_gen++; }
+    my array @ctxs = ();
+    foreach my scalar $v (@{$vhosts}) {
+        my str $vc = "" . $v->{"cert"};
+        my str $vk = "" . $v->{"key"};
+        my str $vo = exists(%{$v}, "ocsp") ? ("" . $v->{"ocsp"}) : "";
+        my scalar $made = 0;
+        my str $verr = "";
+        __C__ {
+            char msg[300]; msg[0] = 0;
+            char *c = strada_to_str(vc), *k = strada_to_str(vk), *o = strada_to_str(vo), *mv = strada_to_str(min_version);
+            char *cl = strada_to_str(ciphers), *cs = strada_to_str(suites);
+            SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+            if (!ctx) {
+                snprintf(msg, sizeof(msg), "SSL_CTX_new failed");
+            } else {
+                int ver = (mv && strcmp(mv, "1.3") == 0) ? TLS1_3_VERSION : TLS1_2_VERSION;
+                const char *list = (cl && *cl) ? cl
+                    : "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:"
+                      "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+                SSL_CTX_set_min_proto_version(ctx, ver);
+                SSL_CTX_set_cipher_list(ctx, list);
+                if (cs && *cs) SSL_CTX_set_ciphersuites(ctx, cs);
+                SSL_CTX_set_options(ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+                SSL_CTX_set_alpn_select_cb(ctx, cannoli_alpn_select, NULL);
+                if (!cannoli_load_cert(ctx, c, k, msg, sizeof(msg))) {
+                    SSL_CTX_free(ctx);
+                } else if (o && *o && !cannoli_ocsp_set(ctx, o)) {
+                    snprintf(msg, sizeof(msg), "ocsp_response %s: not a readable DER OCSP response", o);
+                    SSL_CTX_free(ctx);
+                } else {
+                    made = strada_new_int((int64_t)(intptr_t)ctx);
+                }
+            }
+            free(c); free(k); free(o); free(mv); free(cl); free(cs);
+            verr = strada_new_str(msg);
+        }
+        if (length($verr) > 0) { $err = $vc . ": " . $verr; last; }
+        push(@ctxs, {"ctx" => $made, "names" => $v->{"names"}});
+    }
+    if (length($err) == 0) {
+        __C__ {
+            char msg[300]; msg[0] = 0;
+            cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(server);
+            char *o = strada_to_str(ocsp);
+            if (!h || h->socket_fd != (int)strada_to_int(expect_fd) || !h->ctx) snprintf(msg, sizeof(msg), "unexpected ssl module layout");
+            else if (!cannoli_ocsp_set(h->ctx, o ? o : "")) snprintf(msg, sizeof(msg), "ssl.ocsp_response %s: not a readable DER OCSP response", o ? o : "");
+            free(o);
+            err = strada_new_str(msg);
+        }
+    }
+    if (length($err) > 0) {
+        __C__ { cannoli_ocsp_prune(0); }
+        foreach my scalar $x (@ctxs) {
+            my scalar $cx = $x->{"ctx"};
+            __C__ { SSL_CTX_free((SSL_CTX *)(intptr_t)strada_to_int(cx)); }
+        }
+        return $err;
+    }
+    # swap in the new SNI table (old contexts stay alive: connections in
+    # progress may still use them; their stapled responses are dropped)
+    __C__ {
+        cannoli_ocsp_prune(1);
+        for (int i = 0; i < cannoli_sni_n; i++) free(cannoli_sni[i].name);
+        cannoli_sni_n = 0;
+    }
+    foreach my scalar $x (@ctxs) {
+        my scalar $cx = $x->{"ctx"};
+        foreach my str $nm (@{$x->{"names"}}) {
+            __C__ {
+                char *n = strada_to_str(nm);
+                if (n && cannoli_sni_n < CANNOLI_SNI_MAX) {
+                    cannoli_sni[cannoli_sni_n].name = n;
+                    cannoli_sni[cannoli_sni_n].ctx = (SSL_CTX *)(intptr_t)strada_to_int(cx);
+                    cannoli_sni_n++;
+                } else free(n);
+            }
+        }
+    }
+    __C__ {
+        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(server);
+        if (h && h->ctx) SSL_CTX_set_tlsext_servername_callback(h->ctx, cannoli_sni_cb);
+    }
+    return "";
+}
+
+# Trust the CAs in $file for a client connection made by ssl::attach_fd
+# (before its handshake). "" or an error.
+func trust_file(int $conn, str $file) str {
+    my scalar $err = "";
+    __C__ {
+        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        char *f = strada_to_str(file);
+        if (!h || !h->ctx) { strada_decref(err); err = strada_new_str("no TLS context"); }
+        else if (SSL_CTX_load_verify_locations(h->ctx, f, NULL) != 1) {
+            char msg[300];
+            cannoli_ssl_errstr(msg, sizeof(msg), f ? f : "");
+            strada_decref(err);
+            err = strada_new_str(msg);
+        }
+        free(f);
+    }
+    return "" . $err;
+}
+
+# Offer h2 in ALPN (server.http2).
+func set_http2(int $on) void {
+    __C__ { cannoli_h2_on = strada_to_int(on) ? 1 : 0; }
+}
+
+# The ALPN protocol a connection negotiated ("h2", "http/1.1" or "").
+func alpn(int $conn) str {
+    my int $expect_fd = ssl::fd($conn);
+    my scalar $p = "";
+    __C__ {
+        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        if (h && h->socket_fd == (int)strada_to_int(expect_fd) && h->ssl) {
+            const unsigned char *d = NULL;
+            unsigned int n = 0;
+            SSL_get0_alpn_selected(h->ssl, &d, &n);
+            if (d && n) { strada_decref(p); p = strada_new_str_len((const char *)d, n); }
+        }
+    }
+    return "" . $p;
 }
 
 # Negotiated protocol of a connection ("TLSv1.3"), for logs/diagnostics.

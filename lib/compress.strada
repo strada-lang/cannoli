@@ -52,6 +52,49 @@ static const char* compress_get_bytes(StradaValue *sv) {
 }
 }
 
+__C__ {
+#ifdef CANNOLI_HAVE_BROTLI
+#include <brotli/encode.h>
+#endif
+}
+
+# 1 when this build can produce brotli (built with libbrotlienc)
+func have_brotli() int {
+    my scalar $r = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_BROTLI
+        r = strada_new_int(1);
+#endif
+    }
+    return $r;
+}
+
+# Compress data with brotli ("" when unavailable or on failure). Quality 5
+# is the usual on-the-fly trade-off (nginx's brotli module defaults to 6).
+func brotli(str $data, int $quality = 5) str {
+    my scalar $result = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_BROTLI
+        size_t n = compress_get_byte_len(data);
+        const char *in = compress_get_bytes(data);
+        if (n > 0 && in) {
+            size_t cap = BrotliEncoderMaxCompressedSize(n);
+            if (cap == 0) cap = n + 1024;
+            uint8_t *out = malloc(cap);
+            size_t outlen = cap;
+            int q = (int)strada_to_int(quality);
+            if (q < 0 || q > 11) q = 5;
+            if (out && BrotliEncoderCompress(q, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_TEXT, n, (const uint8_t *)in, &outlen, out)) {
+                strada_decref(result);
+                result = strada_new_str_len((const char *)out, outlen);
+            }
+            free(out);
+        }
+#endif
+    }
+    return $result;
+}
+
 # Compress data using gzip format
 func gzip(str $data) str {
     my str $result = "";

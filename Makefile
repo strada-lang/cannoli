@@ -11,6 +11,18 @@
 # development builds use:  make STRADA_FLAGS="-O0 --no-lto"
 STRADA ?= strada
 STRADA_FLAGS ?=
+# crypt(3) for htpasswd files: libcrypt on Linux, part of libc on macOS
+CRYPT_LIB := $(shell tools/have_lib.sh crypt)
+# brotli compression (optional: libbrotlienc; gzip only without it)
+BROTLI_LIB := $(shell tools/have_lib.sh brotlienc)
+BROTLI_FLAGS := $(if $(BROTLI_LIB),-D CANNOLI_HAVE_BROTLI $(BROTLI_LIB))
+# HTTP/2 (optional: nghttp2's headers and library). NGHTTP2_PREFIX=DIR for a
+# copy outside the system paths (DIR/include, DIR/lib).
+NGHTTP2_PREFIX ?=
+NGHTTP2_INC := $(if $(NGHTTP2_PREFIX),-I $(NGHTTP2_PREFIX)/include)
+NGHTTP2_LDIR := $(if $(NGHTTP2_PREFIX),-L $(NGHTTP2_PREFIX)/lib)
+HAVE_NGHTTP2 := $(shell tools/have_header.sh nghttp2/nghttp2.h $(NGHTTP2_INC) && echo 1)
+NGHTTP2_FLAGS := $(if $(HAVE_NGHTTP2),-D CANNOLI_HAVE_NGHTTP2 $(NGHTTP2_INC) $(NGHTTP2_LDIR) -l nghttp2)
 
 SRC_DIR := src
 LIB_DIR := lib
@@ -33,6 +45,9 @@ SOURCES := \
 	$(SRC_DIR)/cannoli_obj.strada \
 	$(SRC_DIR)/router.strada \
 	$(SRC_DIR)/static.strada \
+	$(SRC_DIR)/edge.strada \
+	$(SRC_DIR)/proxy.strada \
+	$(SRC_DIR)/http2.strada \
 	$(SRC_DIR)/vmapp.strada \
 	$(SRC_DIR)/server.strada \
 	$(SRC_DIR)/fastcgi.strada \
@@ -71,7 +86,7 @@ $(COMBINED): $(SOURCES) | $(BUILD_DIR)
 # Build the binary using strada wrapper
 $(TARGET): $(COMBINED)
 	@echo "Compiling..."
-	@$(STRADA) $(STRADA_FLAGS) -lffi -lz $(COMBINED) -o $(TARGET)
+	@$(STRADA) $(STRADA_FLAGS) -lffi -lz $(CRYPT_LIB) $(BROTLI_FLAGS) $(NGHTTP2_FLAGS) $(COMBINED) -o $(TARGET)
 
 # Run tests
 test: $(TARGET)

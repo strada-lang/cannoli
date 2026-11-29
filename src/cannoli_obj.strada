@@ -71,6 +71,7 @@ func Cannoli_new(hash %req) scalar {
     }
     if (exists(%req, "body_file")) { $self{"_body_file"} = $req{"body_file"}; }
     if (exists(%req, "_cgi")) { $self{"_cgi"} = 1; }
+    if (exists(%req, "_h2")) { $self{"_h2"} = 1; }
     if (exists(%req, "script_name")) { $self{"_script_name"} = $req{"script_name"}; }
     if (exists(%req, "_conn_buffer")) { $self{"_conn_buffer"} = $req{"_conn_buffer"}; }
     if (exists(%req, "_conn")) {
@@ -796,6 +797,15 @@ func Cannoli_start_chunked(scalar $self) scalar {
         $i = $i + 1;
     }
 
+    if (exists(%{$self}, "_h2")) {
+        # HTTP/2: the stream is collected and sent as one response
+        Cannoli::Response::remove_header(%res, "Content-Length");
+        $self->{"_chunked"} = 1;
+        $self->{"_h2_res"} = \%res;
+        $self->{"_h2_body"} = "";
+        return $self;
+    }
+
     if (exists(%{$self}, "_cgi")) {
         # CGI: headers in CGI form, then the body as plain bytes; the web
         # server does the framing towards the client.
@@ -832,6 +842,10 @@ func Cannoli_write_chunk(scalar $self, str $data) int {
         return 0;
     }
 
+    if (exists(%{$self}, "_h2")) {
+        $self->{"_h2_body"} = $self->{"_h2_body"} . $data;
+        return $byte_len;
+    }
     if (exists(%{$self}, "_cgi")) {
         return Cannoli::CGI::write($data) == 1 ? $byte_len : -1;
     }
@@ -852,7 +866,7 @@ func Cannoli_write_chunk(scalar $self, str $data) int {
 
 # End the chunked response - sends terminating chunk
 func Cannoli_end_chunked(scalar $self) scalar {
-    if (exists(%{$self}, "_cgi")) { return $self; }
+    if (exists(%{$self}, "_cgi") || exists(%{$self}, "_h2")) { return $self; }
     my str $terminator = "0\r\n\r\n";
 
     if (exists(%{$self}, "_conn")) {
@@ -883,6 +897,7 @@ func Cannoli_is_chunked(scalar $self) int {
 # cross-site WebSocket hijacking), "*" = any, or a comma-separated list of
 # origins ("https://app.example.com").
 func Cannoli_ws_accept(scalar $self, str $protocol = "", str $allowed_origins = "") scalar {
+    if (exists(%{$self}, "_h2")) { return undef; }    # no upgrades over HTTP/2
     my hash %req = ();
     $req{"method"} = $self->{"_method"};
     $req{"headers"} = $self->{"_headers"};

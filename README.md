@@ -87,6 +87,149 @@ replaced, a live one is refused -- or `host:port` for TCP (default
 `127.0.0.1:9000`). Keep TCP on loopback or a private network: FastCGI
 parameters such as `REMOTE_ADDR` and `HTTPS` are trusted as sent.
 
+### Configuration in the style of nginx
+
+The configuration file can do much of what nginx's does: virtual hosts,
+locations, access rules, authentication, rate limits, rewrites, static
+roots, reverse proxying with load balancing and health checks, FastCGI to
+PHP-FPM and the like, caching, TCP stream proxying, HTTP/2 and per-site TLS
+certificates. Nothing of it runs unless a section asks for it; a request
+that no location claims goes to the application as before.
+
+```ini
+[server]
+http2 = on                       # HTTP/2 on the TLS port (ALPN); http2_cleartext = on for h2c
+[log]
+format = '$remote_addr "$request" $status $body_bytes_sent $request_time up=$upstream_addr'
+
+[vhost example.com]
+names = www.example.com *.example.org   # also ".example.com", "~regex"
+default = 1                      # for Hosts no vhost names (otherwise: no vhost)
+cert = /etc/ssl/example.pem      # its own certificate (SNI); ocsp_response = file.der staples OCSP
+key = /etc/ssl/example.key
+add_header = Strict-Transport-Security max-age=31536000
+
+[location /static/]              # also "= /exact", "^~ /prefix", "~ regex", "~* regex"
+host = example.com               # only for that vhost (inherits its access rules)
+alias = /srv/www/                # or root = /srv/www
+try_files = $uri $uri/ /index.html
+compress = on                    # brotli / gzip for text responses
+expires = 1h
+
+[location /admin/]
+allow = 10.0.0.0/8               # first match wins; IPv6 too
+allow = ::1
+deny = all
+auth_basic = Admin area
+auth_basic_user_file = /etc/cannoli/htpasswd   # $apr1$, bcrypt, $5$/$6$, {SHA}
+
+[limit_req_zone api]
+key = $remote_addr
+rate = 10r/s
+
+[upstream backend]
+server = 10.0.0.1:8080 weight=2 max_fails=3 fail_timeout=10s
+server = 10.0.0.2:8080
+server = 10.0.0.3:8080 backup
+least_conn                       # or ip_hash; round robin by default
+health_check = /healthz interval=5s fails=2 passes=1
+
+[location /api/]
+limit_req = zone=api burst=20 nodelay
+proxy_pass = http://backend/     # the location prefix is replaced by "/"
+proxy_set_header = Host $host
+proxy_cache = main
+proxy_cache_valid = 200 10m
+
+[cache main]
+path = /var/cache/cannoli
+max_size = 1G
+inactive = 1h
+
+[location ~ \.php$]
+root = /srv/php
+fastcgi_pass = unix:/run/php/php-fpm.sock
+fastcgi_param = APP_ENV production
+
+[location /old/]
+rewrite = ^/old/(.*)$ /new/$1 permanent
+[location = /status]
+return = 200 ok
+
+[map $http_x_tier $tier]         # and [geo $where]: 10.0.0.0/8 = internal
+default = free
+gold = premium
+~^plat = premium-plus
+
+[stream postgres]                # TCP proxy, in a process of its own
+listen = 127.0.0.1:15432
+proxy_pass = 10.0.0.5:5432
+```
+
+| Directive (in `[location]` or `[vhost]`) | Does |
+|---|---|
+| `allow`, `deny` | Address / network rules, in order, first match wins |
+| `auth_basic`, `auth_basic_user_file` | HTTP basic authentication against an htpasswd file |
+| `limit_req = zone=Z burst=N [nodelay]`, `limit_req_status` | Leaky-bucket rate limit shared by all workers; over the burst: 503 (or the status set). Loop workers delay requests within the burst; classic workers pass them at once |
+| `rewrite = REGEX REPLACEMENT [last\|break\|redirect\|permanent]` | Rewrite the URI; `last` searches the locations again |
+| `return = CODE [TEXT or URL]` | Answer directly |
+| `root`, `alias`, `index`, `try_files`, `autoindex`, `expires` | Static files |
+| `add_header = NAME VALUE` | Add a header to every response from this location |
+| `compress = on` | Brotli (when built with libbrotlienc) or gzip for text responses |
+| `client_max_body_size` | Body limit for this location |
+| `library = app.so[:options]` or `app.strada` | A handler library for this location, behind its access rules |
+| `proxy_pass = http://UPSTREAM[/uri]`, `http://host:port`, `https://...`, `unix:/path` | Reverse proxy: request body passed on, response streamed back (large or unknown-length bodies are streamed, smaller ones buffered), WebSocket upgrades tunnelled |
+| `proxy_ssl_verify = on`, `proxy_ssl_name`, `proxy_ssl_trusted_certificate` | For `https://` upstreams: verify the certificate (off by default, as in nginx) against the system CAs or the given file, for the upstream's name or `proxy_ssl_name`. The TLS handshake does not block a loop worker |
+| `proxy_set_header`, `proxy_hide_header`, `proxy_connect_timeout`, `proxy_read_timeout`, `proxy_next_upstream_tries`, `proxy_websocket` | Proxy options. `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host` are set unless overridden; an empty value removes a header |
+| `proxy_cache = ZONE`, `proxy_cache_valid = [CODES] TIME`, `proxy_cache_key` | Cache GET responses in files. Not stored: responses with `Set-Cookie`, `private`, `no-store`, `no-cache`, or a `Vary` other than `Accept-Encoding`; requests with `Authorization` bypass it. `Cache-Control: max-age` from the upstream wins over `proxy_cache_valid` |
+| `proxy_cache_lock = on`, `proxy_cache_lock_timeout` | One request fetches a missing entry; the others wait for it (up to the timeout, 5 s by default) |
+| `proxy_cache_use_stale = error timeout updating http_500 http_502 http_503 http_504` | Serve an expired entry when the upstream fails, or (`updating`) while another request refreshes it |
+| `proxy_cache_purge = on` | `PURGE /url` removes that URL's entry (every variant); restrict it with `allow`/`deny` |
+| `fastcgi_pass = unix:/path` or `host:port` or `UPSTREAM`, `fastcgi_param`, `fastcgi_index`, `fastcgi_read_timeout` | FastCGI client (PHP-FPM): the usual CGI parameters are sent, `SCRIPT_FILENAME` from `root`; responses over 1 MB are streamed |
+
+Variables work in values: `$host`, `$uri`, `$request_uri`, `$args`,
+`$arg_NAME`, `$http_NAME`, `$cookie_NAME`, `$remote_addr`, `$remote_user`,
+`$scheme`, `$request_method`, `$request`, `$request_id`, `$server_name`,
+`$status`, `$body_bytes_sent`, `$request_time`, `$time_local`,
+`$time_iso8601`, `$msec`, `$upstream_addr`, `$upstream_status`,
+`$upstream_response_time`, `$upstream_cache_status`, `$1`..`$9` (regex
+captures), and the ones `[map]` and `[geo]` define.
+
+Upstream peers that fail `max_fails` times are skipped for `fail_timeout`,
+and active health checks (run by the master) take a peer out after `fails`
+failed checks; both are shared by all workers. Retries: connection
+failures always move on to the next peer; a failure after the request was
+sent only for GET, HEAD and OPTIONS.
+
+`[stream]` proxies TCP, or UDP with `listen = udp:host:port` (each client
+address gets a session; `proxy_responses = 1` ends it after one reply, as
+for DNS; `proxy_timeout` of silence ends it otherwise, 30 s by default for
+UDP). TCP relays pass a half-close on: when one side finishes sending, the
+other side is told and the reply still gets through.
+
+`server.aio = on` makes loop workers read large static files on helper
+threads, so a slow disk does not stall the worker's other connections
+(classic workers use `sendfile(2)`).
+
+`cannoli -t` checks all of this (unknown directives, bad regexes, missing
+zones and upstreams), and SIGHUP reloads it; a configuration that does not
+pass is refused and the running one kept. Stream listeners are bound at
+startup and not changed by a reload.
+
+**HTTP/2** (`http2 = on`): needs nghttp2 at build time (`libnghttp2-dev`;
+`make NGHTTP2_PREFIX=DIR` for a copy elsewhere). Requests are dispatched
+like HTTP/1.1 ones, one stream at a time per connection; WebSockets fall
+back to HTTP/1.1 and a handler's chunked stream is sent as one response.
+nghttp2 handles the protocol's abuse cases (rapid reset, floods). HTTP/3
+is not supported.
+
+**Not like nginx:** no HTTP/3 or QUIC, `limit_req` delays only in loop
+workers, the cache does not answer conditional requests itself (they go to
+the upstream), and there is no scripting language in the configuration
+(use a `library`). Each loop-worker connection costs about 64 KB of memory (a
+green task's stack); one loop worker held 10,000 concurrent in-flight
+requests in testing, so plan memory accordingly.
+
 ### CGI Mode (Apache and friends)
 
 `cannoli --cgi` serves exactly one request the old-fashioned way: the

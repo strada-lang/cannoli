@@ -32,6 +32,9 @@ cat "$CANNOLI_DIR/src/config.strada" \
     "$CANNOLI_DIR/src/cannoli_obj.strada" \
     "$CANNOLI_DIR/src/router.strada" \
     "$CANNOLI_DIR/src/static.strada" \
+    "$CANNOLI_DIR/src/edge.strada" \
+    "$CANNOLI_DIR/src/proxy.strada" \
+    "$CANNOLI_DIR/src/http2.strada" \
     "$CANNOLI_DIR/src/vmapp.strada" \
     "$CANNOLI_DIR/src/server.strada" \
     "$CANNOLI_DIR/src/fastcgi.strada" \
@@ -44,6 +47,6 @@ cat "$CANNOLI_DIR/src/config.strada" \
 # built unoptimized for speed; override with STRADA_TEST_FLAGS.
 STRADA="${STRADA:-strada}"
 STRADA_TEST_FLAGS="${STRADA_TEST_FLAGS--O0 --no-lto}"
-"$STRADA" $STRADA_TEST_FLAGS "$COMBINED" -o "/tmp/$TEST_NAME" -l z
+"$STRADA" $STRADA_TEST_FLAGS "$COMBINED" -o "/tmp/$TEST_NAME" -l z $("$CANNOLI_DIR/tools/have_lib.sh" crypt)
 
 echo "Built /tmp/$TEST_NAME"

@@ -492,9 +492,13 @@ func Cannoli_Static_handle_request(scalar $srv, str $method, str $url, scalar $r
                     }
                 }
             }
-            if (length($encoding) == 0 && $srv->{"gzip"} == 1 && $size >= 256 && $size <= 1048576
-                && ::accepts_encoding($accept_enc, "gzip") == 1) {
-                $encoding = "gzip";   # compressed below, after the conditional check
+            if (length($encoding) == 0 && $srv->{"gzip"} == 1 && $size >= 256 && $size <= 1048576) {
+                # brotli when this build has it and the client takes it
+                if (compress::have_brotli() == 1 && ::accepts_encoding($accept_enc, "br") == 1) {
+                    $encoding = "br";
+                } elsif (::accepts_encoding($accept_enc, "gzip") == 1) {
+                    $encoding = "gzip";   # compressed below, after the conditional check
+                }
             }
         }
     }
@@ -547,7 +551,7 @@ func Cannoli_Static_handle_request(scalar $srv, str $method, str $url, scalar $r
         if (length($enc_file) > 0) {
             $encoded = slurp($enc_file);
         } else {
-            $encoded = compress::gzip(slurp($fs));
+            $encoded = $encoding eq "br" ? compress::brotli(slurp($fs)) : compress::gzip(slurp($fs));
             if (core::byte_length($encoded) == 0 || core::byte_length($encoded) >= $size) {
                 $encoded = "";   # not worth it: send the identity bytes
             }

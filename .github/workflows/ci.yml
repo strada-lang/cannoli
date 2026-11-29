@@ -17,7 +17,8 @@ jobs:
         run: |
           sudo apt-get update
           # libreadline-dev: Strada's strada-jit tool does not compile without it
-          sudo apt-get install -y build-essential zlib1g-dev libssl-dev libperl-dev libreadline-dev \
+          # libbrotli-dev, libnghttp2-dev: optional (brotli, HTTP/2); built in when present
+          sudo apt-get install -y build-essential zlib1g-dev libssl-dev libperl-dev libreadline-dev libbrotli-dev libnghttp2-dev \
             curl netcat-openbsd python3 openssl apache2-utils xxd
 
       - name: Build and install Strada

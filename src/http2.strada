@@ -1,0 +1,598 @@
+/*
+ This file is part of the Strada Language (https://github.com/mjflick/strada-lang).
+ Copyright (c) 2026 Michael J. Flickinger
+ 
+ This program is free software: you can redistribute it and/or modify  
+ it under the terms of the GNU General Public License as published by  
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but 
+ WITHOUT ANY WARRANTY; without even the implied warranty of 
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU 
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License 
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+package Cannoli::Http2;
+
+# cannoli/src/http2.strada - HTTP/2 (RFC 9113) through nghttp2
+#
+#   [server]
+#   http2 = on          # over TLS: offered by ALPN ("h2", then "http/1.1")
+#   http2_cleartext = on  # also h2c with prior knowledge on the plain port
+#
+# A connection that negotiates h2 is served here instead of the HTTP/1.1
+# loop. nghttp2 does the framing, HPACK, flow control and the protocol's
+# safety checks (rapid reset, header and settings floods); each request,
+# once its headers and body are in, is turned into the same request hash
+# HTTP/1.1 produces and dispatched the same way (pipeline, libraries,
+# router), one stream at a time per connection.
+#
+# What HTTP/2 cannot carry: WebSocket upgrades (the client falls back to
+# HTTP/1.1 for those) and handlers that write to the raw connection. A
+# handler's chunked stream ($c->start_chunked / write_chunk) is collected
+# and sent as one response.
+#
+# Built only when nghttp2's headers are found (Makefile: CANNOLI_HAVE_NGHTTP2).
+
+__C__ {
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#ifdef CANNOLI_HAVE_NGHTTP2
+#include <nghttp2/nghttp2.h>
+
+#define H2_MAX_HEADER_BYTES 65536
+
+typedef struct h2_stream {
+    int32_t id;
+    char *head; size_t head_len, head_cap;   /* method, path, authority, scheme, header lines */
+    char *method, *path, *authority, *scheme;
+    char *body; size_t body_len, body_cap;
+    int too_large, bad, ready, done;
+    /* response */
+    char *rbody; size_t rlen, roff;
+    int rfd; int64_t rfoff, rfleft;
+    struct h2_stream *next;
+} h2_stream;
+
+typedef struct {
+    nghttp2_session *s;
+    char *out; size_t out_len, out_cap;
+    h2_stream *streams;
+    int64_t max_body;
+    int64_t buffered, max_buffered;   /* request bodies held, over all streams */
+    int bad_conn;
+} h2_conn;
+
+static void h2_append(char **buf, size_t *len, size_t *cap, const char *d, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t nc = (*cap ? *cap * 2 : 1024);
+        while (nc < *len + n + 1) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, d, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+static h2_stream *h2_find(h2_conn *c, int32_t id) {
+    for (h2_stream *st = c->streams; st; st = st->next) if (st->id == id) return st;
+    return NULL;
+}
+
+static void h2_free_stream(h2_stream *st) {
+    free(st->head); free(st->method); free(st->path); free(st->authority); free(st->scheme);
+    free(st->body); free(st->rbody);
+    if (st->rfd >= 0) close(st->rfd);
+    free(st);
+}
+
+static ssize_t h2_send_cb(nghttp2_session *s, const uint8_t *data, size_t length, int flags, void *ud) {
+    (void)s; (void)flags;
+    h2_conn *c = ud;
+    h2_append(&c->out, &c->out_len, &c->out_cap, (const char *)data, length);
+    return (ssize_t)length;
+}
+
+static int h2_begin_headers_cb(nghttp2_session *s, const nghttp2_frame *f, void *ud) {
+    (void)s;
+    h2_conn *c = ud;
+    if (f->hd.type != NGHTTP2_HEADERS || f->headers.cat != NGHTTP2_HCAT_REQUEST) return 0;
+    h2_stream *st = calloc(1, sizeof(h2_stream));
+    if (!st) return NGHTTP2_ERR_CALLBACK_FAILURE;
+    st->id = f->hd.stream_id;
+    st->rfd = -1;
+    st->next = c->streams;
+    c->streams = st;
+    return 0;
+}
+
+static int h2_has_ctl(const uint8_t *v, size_t n) {
+    for (size_t i = 0; i < n; i++) if (v[i] == '\r' || v[i] == '\n' || v[i] == 0) return 1;
+    return 0;
+}
+
+static int h2_header_cb(nghttp2_session *s, const nghttp2_frame *f, const uint8_t *name, size_t namelen,
+                        const uint8_t *value, size_t valuelen, uint8_t flags, void *ud) {
+    (void)s; (void)flags;
+    h2_conn *c = ud;
+    if (f->hd.type != NGHTTP2_HEADERS) return 0;
+    h2_stream *st = h2_find(c, f->hd.stream_id);
+    if (!st) return 0;
+    if (st->head_len + namelen + valuelen + 4 > H2_MAX_HEADER_BYTES) { st->too_large = 1; return 0; }
+    if (h2_has_ctl(name, namelen) || h2_has_ctl(value, valuelen)) { st->bad = 1; return 0; }
+    char **slot = NULL;
+    if (namelen == 7 && memcmp(name, ":method", 7) == 0) slot = &st->method;
+    else if (namelen == 5 && memcmp(name, ":path", 5) == 0) slot = &st->path;
+    else if (namelen == 10 && memcmp(name, ":authority", 10) == 0) slot = &st->authority;
+    else if (namelen == 7 && memcmp(name, ":scheme", 7) == 0) slot = &st->scheme;
+    if (slot) {
+        free(*slot);
+        *slot = strndup((const char *)value, valuelen);
+        return 0;
+    }
+    if (namelen > 0 && name[0] == ':') { st->bad = 1; return 0; }
+    /* HTTP/1.1 header lines for the request parser */
+    h2_append(&st->head, &st->head_len, &st->head_cap, (const char *)name, namelen);
+    h2_append(&st->head, &st->head_len, &st->head_cap, ": ", 2);
+    h2_append(&st->head, &st->head_len, &st->head_cap, (const char *)value, valuelen);
+    h2_append(&st->head, &st->head_len, &st->head_cap, "\r\n", 2);
+    return 0;
+}
+
+static int h2_data_cb(nghttp2_session *s, uint8_t flags, int32_t id, const uint8_t *data, size_t len, void *ud) {
+    (void)s; (void)flags;
+    h2_conn *c = ud;
+    h2_stream *st = h2_find(c, id);
+    if (!st) return 0;
+    if ((int64_t)(st->body_len + len) > c->max_body || c->buffered + (int64_t)len > c->max_buffered) { st->too_large = 1; return 0; }
+    c->buffered += (int64_t)len;
+    h2_append(&st->body, &st->body_len, &st->body_cap, (const char *)data, len);
+    return 0;
+}
+
+static int h2_frame_recv_cb(nghttp2_session *s, const nghttp2_frame *f, void *ud) {
+    (void)s;
+    h2_conn *c = ud;
+    if ((f->hd.type == NGHTTP2_HEADERS || f->hd.type == NGHTTP2_DATA) && (f->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+        h2_stream *st = h2_find(c, f->hd.stream_id);
+        if (st) st->ready = 1;
+    }
+    return 0;
+}
+
+static int h2_stream_close_cb(nghttp2_session *s, int32_t id, uint32_t err, void *ud) {
+    (void)s; (void)err;
+    h2_conn *c = ud;
+    h2_stream **pp = &c->streams;
+    while (*pp) {
+        if ((*pp)->id == id) { h2_stream *dead = *pp; *pp = dead->next; c->buffered -= (int64_t)dead->body_len; h2_free_stream(dead); break; }
+        pp = &(*pp)->next;
+    }
+    return 0;
+}
+
+static ssize_t h2_read_cb(nghttp2_session *s, int32_t id, uint8_t *buf, size_t length, uint32_t *flags,
+                          nghttp2_data_source *src, void *ud) {
+    (void)s; (void)src;
+    h2_conn *c = ud;
+    h2_stream *st = h2_find(c, id);
+    if (!st) { *flags |= NGHTTP2_DATA_FLAG_EOF; return 0; }
+    if (st->rfd >= 0) {
+        size_t want = length;
+        if ((int64_t)want > st->rfleft) want = (size_t)st->rfleft;
+        ssize_t n = want ? pread(st->rfd, buf, want, (off_t)st->rfoff) : 0;
+        if (n < 0) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        st->rfoff += n; st->rfleft -= n;
+        if (st->rfleft <= 0 || n == 0) *flags |= NGHTTP2_DATA_FLAG_EOF;
+        return n;
+    }
+    size_t left = st->rlen - st->roff;
+    size_t n = left < length ? left : length;
+    if (n) memcpy(buf, st->rbody + st->roff, n);
+    st->roff += n;
+    if (st->roff >= st->rlen) *flags |= NGHTTP2_DATA_FLAG_EOF;
+    return (ssize_t)n;
+}
+#endif
+}
+
+func Cannoli_Http2_available() int {
+    my scalar $r = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        r = strada_new_int(1);
+#endif
+    }
+    return $r;
+}
+
+# A new server session (0 when HTTP/2 is not built in).
+func Cannoli_Http2_session(int $max_body, int $max_streams) int {
+    my scalar $h = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = calloc(1, sizeof(h2_conn));
+        nghttp2_session_callbacks *cb = NULL;
+        if (c && nghttp2_session_callbacks_new(&cb) == 0) {
+            c->max_body = strada_to_int(max_body);
+            /* at most two full-size bodies (or 16 MB) buffered per connection */
+            c->max_buffered = c->max_body * 2 > 16777216 ? c->max_body * 2 : 16777216;
+            nghttp2_session_callbacks_set_send_callback(cb, h2_send_cb);
+            nghttp2_session_callbacks_set_on_begin_headers_callback(cb, h2_begin_headers_cb);
+            nghttp2_session_callbacks_set_on_header_callback(cb, h2_header_cb);
+            nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, h2_data_cb);
+            nghttp2_session_callbacks_set_on_frame_recv_callback(cb, h2_frame_recv_cb);
+            nghttp2_session_callbacks_set_on_stream_close_callback(cb, h2_stream_close_cb);
+            nghttp2_option *opt = NULL;
+            nghttp2_option_new(&opt);
+            nghttp2_option_set_max_send_header_block_length(opt, 1 << 20);
+            if (nghttp2_session_server_new2(&c->s, cb, c, opt) == 0) {
+                nghttp2_settings_entry iv[3] = {
+                    { NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, (uint32_t)strada_to_int(max_streams) },
+                    { NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1048576 },
+                    { NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, H2_MAX_HEADER_BYTES },
+                };
+                nghttp2_submit_settings(c->s, NGHTTP2_FLAG_NONE, iv, 3);
+                nghttp2_session_set_local_window_size(c->s, NGHTTP2_FLAG_NONE, 0, 4194304);
+                h = strada_new_int((int64_t)(intptr_t)c);
+            } else { free(c); }
+            nghttp2_option_del(opt);
+            nghttp2_session_callbacks_del(cb);
+        } else { free(c); }
+#endif
+    }
+    return $h;
+}
+
+func Cannoli_Http2_free(int $h) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        if (c) {
+            nghttp2_session_del(c->s);   /* closes (and frees) the remaining streams */
+            while (c->streams) { h2_stream *n = c->streams->next; h2_free_stream(c->streams); c->streams = n; }
+            free(c->out);
+            free(c);
+        }
+#endif
+    }
+}
+
+# Feed received bytes. 0 = fine, -1 = protocol error (the connection ends).
+func Cannoli_Http2_feed(int $h, str $data) int {
+    my scalar $r = -1;
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        size_t n = 0;
+        const char *d = "";
+        if (data && !STRADA_IS_TAGGED_INT(data) && data->type == STRADA_STR && data->value.pv) { d = data->value.pv; n = STRADA_STR_BYTELEN(data); }
+        ssize_t rv = c ? nghttp2_session_mem_recv(c->s, (const uint8_t *)d, n) : -1;
+        r = strada_new_int(rv < 0 ? -1 : 0);
+#endif
+    }
+    return $r;
+}
+
+# Bytes nghttp2 wants to send now ("" = none).
+func Cannoli_Http2_pending(int $h) str {
+    my scalar $out = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        if (c) {
+            nghttp2_session_send(c->s);
+            if (c->out_len > 0) {
+                strada_decref(out);
+                out = strada_new_str_len(c->out, c->out_len);
+                c->out_len = 0;
+            }
+        }
+#endif
+    }
+    return $out;
+}
+
+# 1 while the session still wants to read or write.
+func Cannoli_Http2_alive(int $h) int {
+    my scalar $r = 0;
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        r = strada_new_int(c && (nghttp2_session_want_read(c->s) || nghttp2_session_want_write(c->s)) ? 1 : 0);
+#endif
+    }
+    return $r;
+}
+
+# The next stream whose request is complete: {"id", "raw" => an HTTP/1.1
+# request text, "scheme", "error" => "" | "too_large" | "bad"} or undef.
+func Cannoli_Http2_next(int $h) scalar {
+    my scalar $id = 0;
+    my scalar $raw = "";
+    my scalar $scheme = "";
+    my scalar $err = "";
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        h2_stream *pick = NULL;
+        if (c) for (h2_stream *st = c->streams; st; st = st->next) if (st->ready && !st->done) pick = st;   /* oldest last */
+        if (pick) {
+            pick->done = 1;
+            id = strada_new_int(pick->id);
+            const char *e = pick->too_large ? "too_large" : (pick->bad || !pick->method || !pick->path) ? "bad" : "";
+            err = strada_new_str(e);
+            scheme = strada_new_str(pick->scheme ? pick->scheme : "");
+            if (!*e) {
+                char *t = NULL; size_t tl = 0, tc = 0;
+                h2_append(&t, &tl, &tc, pick->method, strlen(pick->method));
+                h2_append(&t, &tl, &tc, " ", 1);
+                h2_append(&t, &tl, &tc, pick->path, strlen(pick->path));
+                h2_append(&t, &tl, &tc, " HTTP/1.1\r\n", 11);
+                if (pick->authority) {
+                    h2_append(&t, &tl, &tc, "host: ", 6);
+                    h2_append(&t, &tl, &tc, pick->authority, strlen(pick->authority));
+                    h2_append(&t, &tl, &tc, "\r\n", 2);
+                }
+                if (pick->head) h2_append(&t, &tl, &tc, pick->head, pick->head_len);
+                if (pick->body_len > 0 && !(pick->head && strstr(pick->head, "content-length:"))) {
+                    char cl[64];
+                    int k = snprintf(cl, sizeof(cl), "content-length: %zu\r\n", pick->body_len);
+                    h2_append(&t, &tl, &tc, cl, (size_t)k);
+                }
+                h2_append(&t, &tl, &tc, "\r\n", 2);
+                if (pick->body_len) h2_append(&t, &tl, &tc, pick->body, pick->body_len);
+                raw = strada_new_str_len(t ? t : "", tl);
+                free(t);
+            }
+        }
+#endif
+    }
+    if ($id == 0) { return undef; }
+    return {"id" => $id, "raw" => "" . $raw, "scheme" => "" . $scheme, "error" => "" . $err};
+}
+
+# Answer a stream. $head: "Name: value\r\n" lines (already filtered);
+# either $body, or a file part ($file, $offset, $len) when $file is set.
+func Cannoli_Http2_respond(int $h, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
+    my scalar $r = -1;
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        h2_stream *st = c ? h2_find(c, (int32_t)strada_to_int(id)) : NULL;
+        if (st) {
+            size_t hn = 0;
+            const char *hd = "";
+            if (head && !STRADA_IS_TAGGED_INT(head) && head->type == STRADA_STR && head->value.pv) { hd = head->value.pv; hn = STRADA_STR_BYTELEN(head); }
+            /* count lines */
+            size_t lines = 1;
+            for (size_t i = 0; i < hn; i++) if (hd[i] == '\n') lines++;
+            nghttp2_nv *nv = calloc(lines + 1, sizeof(nghttp2_nv));
+            char **names = calloc(lines + 1, sizeof(char *));
+            char status_s[8];
+            snprintf(status_s, sizeof(status_s), "%d", (int)strada_to_int(status));
+            size_t k = 0;
+            nv[k].name = (uint8_t *)":status"; nv[k].namelen = 7;
+            nv[k].value = (uint8_t *)status_s; nv[k].valuelen = strlen(status_s);
+            nv[k].flags = NGHTTP2_NV_FLAG_NONE;
+            k++;
+            const char *p = hd, *end = hd + hn;
+            while (p < end) {
+                const char *eol = memchr(p, '\n', (size_t)(end - p));
+                if (!eol) eol = end;
+                const char *colon = memchr(p, ':', (size_t)(eol - p));
+                if (colon && colon > p) {
+                    size_t nl = (size_t)(colon - p);
+                    char *lname = malloc(nl + 1);
+                    for (size_t i = 0; i < nl; i++) lname[i] = (char)((p[i] >= 'A' && p[i] <= 'Z') ? p[i] + 32 : p[i]);
+                    lname[nl] = 0;
+                    const char *v = colon + 1;
+                    while (v < eol && (*v == ' ' || *v == '\t')) v++;
+                    const char *ve = eol;
+                    while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ')) ve--;
+                    names[k] = lname;
+                    nv[k].name = (uint8_t *)lname; nv[k].namelen = nl;
+                    nv[k].value = (uint8_t *)v; nv[k].valuelen = (size_t)(ve - v);
+                    nv[k].flags = NGHTTP2_NV_FLAG_NONE;
+                    k++;
+                }
+                p = eol < end ? eol + 1 : end;
+            }
+            nghttp2_data_provider dp;
+            memset(&dp, 0, sizeof(dp));
+            dp.read_callback = h2_read_cb;
+            int has_body = !strada_to_int(no_body);
+            char *f = strada_to_str(file);
+            if (has_body && f && *f) {
+                st->rfd = open(f, O_RDONLY | O_CLOEXEC);
+                st->rfoff = strada_to_int(offset);
+                st->rfleft = strada_to_int(len);
+                if (st->rfd < 0) has_body = 0;
+            } else if (has_body) {
+                size_t bn = 0;
+                const char *bd = "";
+                if (body && !STRADA_IS_TAGGED_INT(body) && body->type == STRADA_STR && body->value.pv) { bd = body->value.pv; bn = STRADA_STR_BYTELEN(body); }
+                if (bn == 0) has_body = 0;
+                else { st->rbody = malloc(bn); memcpy(st->rbody, bd, bn); st->rlen = bn; st->roff = 0; }
+            }
+            free(f);
+            int rv = nghttp2_submit_response(c->s, st->id, nv, k, has_body ? &dp : NULL);
+            for (size_t i = 0; i < k; i++) free(names[i]);
+            free(names);
+            free(nv);
+            r = strada_new_int(rv == 0 ? 0 : -1);
+        }
+#endif
+    }
+    return $r;
+}
+
+# Refuse a stream (RST_STREAM with REFUSED_STREAM / PROTOCOL_ERROR).
+func Cannoli_Http2_reset(int $h, int $id) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        if (c) nghttp2_submit_rst_stream(c->s, NGHTTP2_FLAG_NONE, (int32_t)strada_to_int(id), NGHTTP2_PROTOCOL_ERROR);
+#endif
+    }
+}
+
+func Cannoli_Http2_goaway(int $h) void {
+    __C__ {
+#ifdef CANNOLI_HAVE_NGHTTP2
+        h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
+        if (c) nghttp2_session_terminate_session(c->s, NGHTTP2_NO_ERROR);
+#endif
+    }
+}
+
+my array @g_h2_drop = ("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te");
+
+# The response headers in HTTP/2 form: no connection-specific headers.
+func Cannoli_Http2_head_lines(hash %res) str {
+    my str $out = "";
+    my scalar $hdrs = $res{"headers"};
+    if (!defined($hdrs)) { return ""; }
+    foreach my str $n (keys(%{$hdrs})) {
+        my str $l = lc($n);
+        if (Cannoli::Proxy::in_list($l, \@g_h2_drop) == 1) { next; }
+        my scalar $v = $hdrs->{$n};
+        if (defined($v) && ref($v) eq "ARRAY") {
+            foreach my scalar $one (@{$v}) { $out = $out . $l . ": " . $one . "\r\n"; }
+        } else {
+            $out = $out . $l . ": " . (defined($v) ? ("" . $v) : "") . "\r\n";
+        }
+    }
+    return $out;
+}
+
+# Serve an HTTP/2 connection. $already: bytes read before we knew (the
+# cleartext preface). Returns when the client is done or goes away.
+func Cannoli_Http2_serve(scalar $server_ref, scalar $conn, str $already) void {
+    my int $h = ::session($server_ref->{"max_body_size"}, 100);
+    if ($h == 0) { return; }
+    my int $idle_ms = $server_ref->{"loop_mode"} == 1 ? 180000 : $server_ref->{"keep_alive_timeout"} * 1000;
+    if ($idle_ms < 1000) { $idle_ms = 1000; }
+    my int $read_ms = $server_ref->{"timeout"} * 1000;
+    try {
+        if (core::byte_length($already) > 0 && ::feed($h, $already) < 0) { ::free($h); return; }
+        my int $busy = 0;
+        while (1) {
+            my str $out = ::pending($h);
+            if (core::byte_length($out) > 0 && Cannoli::Server::conn_send($server_ref, $conn, $out) == 0) { last; }
+            my scalar $st = ::next($h);
+            while (defined($st)) {
+                ::stream_request($server_ref, $conn, $h, $st);
+                # a classic worker serves one connection at a time: the same
+                # fairness as HTTP/1.1 keep-alive (keep_alive_requests, and
+                # other clients waiting to be accepted) ends this one politely
+                if ($server_ref->{"loop_mode"} != 1) {
+                    my int $cap = $server_ref->{"keep_alive_requests"};
+                    if (($cap > 0 && $conn->{"requests"} >= $cap) || Cannoli::Server::others_waiting($server_ref) == 1) { ::goaway($h); }
+                }
+                $out = ::pending($h);
+                if (core::byte_length($out) > 0 && Cannoli::Server::conn_send($server_ref, $conn, $out) == 0) { ::free($h); return; }
+                $st = ::next($h);
+            }
+            if (::alive($h) == 0) { last; }
+            if (Cannoli::Server::is_draining() == 1 || $_g_h2_stop == 1) { ::goaway($h); $_g_h2_stop = 0; }
+            # wait for more: a short read deadline while a request is
+            # arriving, the idle timeout between requests
+            my str $d = Cannoli::Server::conn_recv($server_ref, $conn, core::mono_ms() + ($busy == 1 ? $read_ms : $idle_ms));
+            if (core::byte_length($d) == 0) { last; }
+            if (::feed($h, $d) < 0) {
+                my str $bye = ::pending($h);
+                if (core::byte_length($bye) > 0) { Cannoli::Server::conn_send($server_ref, $conn, $bye); }
+                last;
+            }
+            Cannoli::Server::touch();
+        }
+    } catch ($e) {
+        Cannoli::Log::error("HTTP/2 connection from " . $conn->{"peer"} . " failed: " . $e);
+    }
+    ::free($h);
+}
+
+my int $_g_h2_stop = 0;
+
+# One request of an HTTP/2 connection, dispatched like an HTTP/1.1 one.
+func Cannoli_Http2_stream_request(scalar $server_ref, scalar $conn, int $h, scalar $st) void {
+    my int $id = $st->{"id"};
+    if ($st->{"error"} eq "too_large") {
+        my hash %r413 = Cannoli::Response::payload_too_large($server_ref->{"max_body_size"});
+        ::respond_res($server_ref, $h, $id, %r413, 0, "");
+        return;
+    }
+    if ($st->{"error"} eq "bad") { ::reset($h, $id); return; }
+    my hash %start = core::gettimeofday();
+    my hash %req = Cannoli::Request::parse($st->{"raw"});
+    $req{"http_version"} = "HTTP/2.0";
+    Cannoli::Server::apply_client_info($server_ref, $conn, \%req);
+    my str $request_id = Cannoli::Server::request_id($server_ref, \%req);
+    $req{"request_id"} = $request_id;
+    $req{"_h2"} = 1;
+    $conn->{"requests"} = $conn->{"requests"} + 1;
+
+    my hash %res = ();
+    my scalar $c = undef;
+    my scalar $after = undef;
+    my str $hp = $server_ref->{"health_path"};
+    if (length($hp) > 0 && $req{"path"} eq $hp) {
+        %res = Cannoli::Response::json(200, Cannoli::Server::sb_health());
+    } elsif ($server_ref->{"rate_limit"} > 0
+             && Cannoli::Server::ip_in_list($req{"remote_addr"}, $server_ref->{"trusted_proxies"}) == 0
+             && Cannoli::Server::sb_rate($req{"remote_addr"}, $server_ref->{"rate_limit"}, $server_ref->{"rate_limit_window"}) == 0) {
+        %res = Cannoli::Response::error_page(429, "Too Many Requests");
+    } else {
+        my int $watched = $server_ref->{"loop_mode"} != 1 ? 1 : 0;
+        if ($watched == 1) { Cannoli::Server::sb_watch(1); }
+        try {
+            my scalar $d = Cannoli::Server::dispatch($server_ref, \%req);
+            %res = %{$d->{"res"}};
+            $c = $d->{"c"};
+            $after = $d->{"after"};
+            if (defined($c) && exists(%{$c}, "_h2_body")) {
+                # a chunked stream collected by $c (see Cannoli_start_chunked)
+                %res = %{$c->{"_h2_res"}};
+                Cannoli::Response::body(%res, "" . $c->{"_h2_body"});
+            }
+        } catch ($err) {
+            Cannoli::Log::error("request " . $request_id . " " . $req{"method"} . " " . $req{"path"} . " failed: " . $err);
+            %res = Cannoli::Response::error_page(500, "Internal Server Error");
+        }
+        if ($watched == 1) { Cannoli::Server::sb_watch(0); }
+    }
+    if ($res{"sent"} == 1 && $res{"status"} == 101) {
+        %res = Cannoli::Response::error_page(400, "Bad Request");   # no upgrades over HTTP/2
+    }
+    ::respond_res($server_ref, $h, $id, %res, $req{"method"} eq "HEAD" ? 1 : 0, $request_id);
+    my hash %end = core::gettimeofday();
+    my int $ms = ($end{"sec"} - $start{"sec"}) * 1000 + int(($end{"usec"} - $start{"usec"}) / 1000);
+    Cannoli::Log::request_timed(%req, %res, $ms);
+    my int $out_bytes = exists(%res, "_file_length") ? $res{"_file_length"} : core::byte_length(defined($res{"body"}) ? ("" . $res{"body"}) : "");
+    Cannoli::Server::sb_record($res{"status"} + 0, $out_bytes, $ms);
+    Cannoli::Server::record_request($ms);
+    if (defined($after) && defined($c)) {
+        try { Cannoli::Server::lib_after($after, $c, $ms); } catch ($ae) { Cannoli::Log::error("cannoli_after_request: " . $ae); }
+    }
+}
+
+func Cannoli_Http2_respond_res(scalar $server_ref, int $h, int $id, hash %res, int $head_only, str $request_id) void {
+    Cannoli::Server::finish_headers($server_ref, %res, $request_id);
+    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
+    my int $status = $res{"status"} + 0;
+    if ($status < 200) { $status = 200; }
+    my int $no_body = ($head_only == 1 || $status == 204 || $status == 304) ? 1 : 0;
+    my str $file = exists(%res, "_file") ? ("" . $res{"_file"}) : "";
+    if (length($file) == 0 && Cannoli::Response::has_header(%res, "Content-Length") == 0 && $no_body == 0) {
+        Cannoli::Response::header(%res, "Content-Length", "" . core::byte_length($body));
+    }
+    ::respond($h, $id, $status, ::head_lines(%res), $body, $file,
+              exists(%res, "_file_offset") ? $res{"_file_offset"} : 0, exists(%res, "_file_length") ? $res{"_file_length"} : 0, $no_body);
+}

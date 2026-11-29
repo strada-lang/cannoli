@@ -680,12 +680,29 @@ func Cannoli_Response_compress_gzip(hash %res) int {
 
 # Compress response if client accepts gzip encoding
 func Cannoli_Response_auto_compress(hash %res, str $accept_encoding) int {
-    # Check if client accepts gzip
+    # brotli first when available and accepted, then gzip
+    if (compress::have_brotli() == 1 && Cannoli::Static::accepts_encoding($accept_encoding, "br") == 1) {
+        my int $r = ::compress_brotli(%res);
+        if ($r == 1) { return 1; }
+    }
     if (index($accept_encoding, "gzip") < 0) {
         return 0;
     }
 
     return ::compress_gzip(%res);
+}
+
+func Cannoli_Response_compress_brotli(hash %res) int {
+    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
+    if (core::byte_length($body) < 1024 || ::has_header(%res, "Content-Encoding")) { return 0; }
+    if (compress::should_compress(::get_header(%res, "Content-Type"), $body) == 0) { return 0; }
+    my str $c = compress::brotli($body);
+    if (core::byte_length($c) == 0 || core::byte_length($c) >= core::byte_length($body)) { return 0; }
+    $res{"body"} = $c;
+    ::header(%res, "Content-Encoding", "br");
+    ::header(%res, "Content-Length", "" . core::byte_length($c));
+    ::header(%res, "Vary", "Accept-Encoding");
+    return 1;
 }
 
 # Check if response is compressed

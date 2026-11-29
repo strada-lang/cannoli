@@ -1,0 +1,1602 @@
+/*
+ This file is part of the Strada Language (https://github.com/mjflick/strada-lang).
+ Copyright (c) 2026 Michael J. Flickinger
+ 
+ This program is free software: you can redistribute it and/or modify  
+ it under the terms of the GNU General Public License as published by  
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but 
+ WITHOUT ANY WARRANTY; without even the implied warranty of 
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU 
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License 
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+package Cannoli::Proxy;
+
+# cannoli/src/proxy.strada - upstreams, HTTP and FastCGI proxying, the
+# response cache, and TCP stream proxying
+#
+#   [upstream api]
+#   server = 10.0.0.1:8080 weight=2 max_fails=3 fail_timeout=10s
+#   server = 10.0.0.2:8080
+#   server = 10.0.0.3:8080 backup
+#   least_conn                     # or ip_hash; round robin by default
+#   health_check = /healthz interval=5s fails=2 passes=1
+#
+#   [location /api/]
+#   proxy_pass = http://api        # or http://127.0.0.1:8080/prefix/
+#   proxy_set_header = Host $host
+#   proxy_cache = main
+#   proxy_cache_valid = 200 10m
+#
+#   [location ~ \.php$]
+#   root = /var/www
+#   fastcgi_pass = unix:/run/php/php-fpm.sock
+#
+#   [stream db]
+#   listen = 127.0.0.1:15432
+#   proxy_pass = 10.0.0.5:5432
+#
+# Peer health (failures, down-until, open connections) lives in the shared
+# scoreboard, so every worker sees what the others found out; active
+# health checks run in the master.
+
+__C__ {
+#include <poll.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
+#include <sys/epoll.h>
+#endif
+
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+
+/* ---- UDP for [stream] with udp listeners ---- */
+static int px_udp_addr(const char *host, int port, struct sockaddr_storage *ss, socklen_t *len) {
+    struct addrinfo hints, *res = NULL;
+    char ps[16];
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    snprintf(ps, sizeof(ps), "%d", port);
+    if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) return -1;
+    memcpy(ss, res->ai_addr, res->ai_addrlen);
+    *len = (socklen_t)res->ai_addrlen;
+    freeaddrinfo(res);
+    return 0;
+}
+
+static int px_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    return fl < 0 ? -1 : fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+/* A readiness set over two fds, for coro_yield_io: one fd that is readable
+ * when either of them is. */
+static int px_set_new(int a, int b) {
+#ifdef __APPLE__
+    int q = kqueue();
+    if (q < 0) return -1;
+    struct kevent ev[2];
+    EV_SET(&ev[0], a, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    EV_SET(&ev[1], b, EVFILT_READ, EV_ADD, 0, 0, NULL);
+    if (kevent(q, ev, 2, NULL, 0, NULL) < 0) { close(q); return -1; }
+    return q;
+#else
+    int e = epoll_create1(EPOLL_CLOEXEC);
+    if (e < 0) return -1;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.fd = a;
+    if (epoll_ctl(e, EPOLL_CTL_ADD, a, &ev) < 0) { close(e); return -1; }
+    ev.data.fd = b;
+    if (epoll_ctl(e, EPOLL_CTL_ADD, b, &ev) < 0) { close(e); return -1; }
+    return e;
+#endif
+}
+}
+
+# UDP sockets (non-blocking): a listener bound to host:port, or a socket
+# connected to an upstream. -1 on failure.
+func Cannoli_Proxy_udp_socket(str $host, int $port, int $listen) int {
+    my scalar $r = -1;
+    __C__ {
+        char *h = strada_to_str(host);
+        struct sockaddr_storage ss;
+        socklen_t sl = 0;
+        int fd = -1;
+        const char *hh = (h && *h && strcmp(h, "*") != 0) ? h : "::";
+        if (px_udp_addr(hh, (int)strada_to_int(port), &ss, &sl) == 0) {
+            fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (fd >= 0) {
+                int one = 1;
+                if (strada_to_int(listen)) {
+                    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                    if (ss.ss_family == AF_INET6) { int z = 0; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &z, sizeof(z)); }
+                    if (bind(fd, (struct sockaddr *)&ss, sl) != 0) { close(fd); fd = -1; }
+                } else if (connect(fd, (struct sockaddr *)&ss, sl) != 0) { close(fd); fd = -1; }
+                if (fd >= 0) px_nonblock(fd);
+            }
+        }
+        free(h);
+        r = strada_new_int(fd);
+    }
+    return $r;
+}
+
+# One datagram from a listener: [data, peer key, peer address] or undef
+# (nothing waiting). The key is the peer's sockaddr, hex-encoded.
+func Cannoli_Proxy_udp_recvfrom(int $fd) scalar {
+    my scalar $data = undef;
+    my scalar $key = "";
+    my scalar $ip = "";
+    __C__ {
+        char buf[65536];
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        ssize_t n = recvfrom((int)strada_to_int(fd), buf, sizeof(buf), 0, (struct sockaddr *)&ss, &sl);
+        if (n >= 0) {
+            data = strada_new_str_len(buf, (size_t)n);
+            char hex[2 * sizeof(ss) + 1];
+            for (socklen_t i = 0; i < sl; i++) snprintf(hex + i * 2, 3, "%02x", ((unsigned char *)&ss)[i]);
+            hex[sl * 2] = 0;
+            strada_decref(key); key = strada_new_str(hex);
+            char ipb[INET6_ADDRSTRLEN] = "";
+            if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&ss)->sin_addr, ipb, sizeof(ipb));
+            else if (ss.ss_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&ss)->sin6_addr, ipb, sizeof(ipb));
+            strada_decref(ip); ip = strada_new_str(ipb);
+        }
+    }
+    if (!defined($data)) { return undef; }
+    return ["" . $data, "" . $key, "" . $ip];
+}
+
+# Send a datagram to the peer named by a key from udp_recvfrom.
+func Cannoli_Proxy_udp_sendto(int $fd, str $data, str $key) int {
+    my scalar $r = -1;
+    __C__ {
+        char *k = strada_to_str(key);
+        struct sockaddr_storage ss;
+        size_t kl = k ? strlen(k) / 2 : 0;
+        if (k && kl <= sizeof(ss)) {
+            for (size_t i = 0; i < kl; i++) { unsigned int b; sscanf(k + i * 2, "%2x", &b); ((unsigned char *)&ss)[i] = (unsigned char)b; }
+            size_t n = 0;
+            const char *d = "";
+            if (data && !STRADA_IS_TAGGED_INT(data) && data->type == STRADA_STR && data->value.pv) { d = data->value.pv; n = STRADA_STR_BYTELEN(data); }
+            r = strada_new_int((int64_t)sendto((int)strada_to_int(fd), d, n, 0, (struct sockaddr *)&ss, (socklen_t)kl));
+        }
+        free(k);
+    }
+    return $r;
+}
+
+# send / recv on a connected UDP socket (recv: undef = nothing waiting)
+func Cannoli_Proxy_udp_send(int $fd, str $data) int {
+    my scalar $r = -1;
+    __C__ {
+        size_t n = 0;
+        const char *d = "";
+        if (data && !STRADA_IS_TAGGED_INT(data) && data->type == STRADA_STR && data->value.pv) { d = data->value.pv; n = STRADA_STR_BYTELEN(data); }
+        r = strada_new_int((int64_t)send((int)strada_to_int(fd), d, n, 0));
+    }
+    return $r;
+}
+
+func Cannoli_Proxy_udp_recv(int $fd) scalar {
+    my scalar $data = undef;
+    __C__ {
+        char buf[65536];
+        ssize_t n = recv((int)strada_to_int(fd), buf, sizeof(buf), 0);
+        if (n >= 0) data = strada_new_str_len(buf, (size_t)n);
+    }
+    return $data;
+}
+
+func Cannoli_Proxy_fd_close(int $fd) void {
+    __C__ { if (strada_to_int(fd) >= 0) close((int)strada_to_int(fd)); }
+}
+
+# The UDP side of a [stream]: one task reads the listener and gives each
+# client address a session with a socket to an upstream peer; the
+# session's task relays the replies back, until proxy_responses replies or
+# proxy_timeout of silence.
+func Cannoli_Proxy_udp_serve(scalar $loop, scalar $edge, scalar $s, int $lfd) void {
+    my hash %sessions = ();
+    while (1) {
+        core::coro_yield_io($lfd, "r", 1000);
+        while (1) {
+            my scalar $dg = ::udp_recvfrom($lfd);
+            if (!defined($dg)) { last; }
+            my str $key = $dg->[1];
+            if (Cannoli::Edge::access_ok($s, $dg->[2]) == 0) { next; }
+            if (!exists(%sessions, $key) || $sessions{$key}->{"done"} == 1) {
+                my int $ufd = -1;
+                my scalar $peer = undef;
+                foreach my scalar $p (::stream_peers($edge, $s, $dg->[2])) {
+                    if (exists(%{$p}, "unix")) { next; }
+                    $ufd = ::udp_socket("" . $p->{"host"}, $p->{"port"}, 0);
+                    if ($ufd >= 0) { $peer = $p; last; }
+                }
+                if ($ufd < 0) { Cannoli::Log::warn("stream " . $s->{"name"} . ": no UDP upstream for " . $dg->[2]); next; }
+                my scalar $sess = {"fd" => $ufd, "done" => 0, "replies" => 0, "last" => core::mono_ms()};
+                $sessions{$key} = $sess;
+                my str $ckey = $key;
+                $loop->spawn(fn () {
+                    my int $idle = $s->{"timeout_ms"};
+                    my int $want = $s->{"responses"};
+                    while ($sess->{"done"} == 0) {
+                        core::coro_yield_io($sess->{"fd"}, "r", 1000);
+                        while (1) {
+                            my scalar $reply = ::udp_recv($sess->{"fd"});
+                            if (!defined($reply)) { last; }
+                            ::udp_sendto($lfd, "" . $reply, $ckey);
+                            $sess->{"replies"} = $sess->{"replies"} + 1;
+                            $sess->{"last"} = core::mono_ms();
+                        }
+                        if (($want > 0 && $sess->{"replies"} >= $want) || core::mono_ms() - $sess->{"last"} > $idle) { $sess->{"done"} = 1; }
+                    }
+                    ::fd_close($sess->{"fd"});
+                });
+            }
+            my scalar $cur = $sessions{$key};
+            $cur->{"last"} = core::mono_ms();
+            ::udp_send($cur->{"fd"}, $dg->[0]);
+        }
+        # forget finished sessions
+        foreach my str $k (keys(%sessions)) { if ($sessions{$k}->{"done"} == 1) { delete($sessions{$k}); } }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# "host:port", "[v6]:port", "unix:/path" -> {"host", "port"} or {"unix"}
+func Cannoli_Proxy_parse_addr(str $a, int $default_port) scalar {
+    if (index($a, "unix:") == 0) { return {"unix" => substr($a, 5, length($a) - 5)}; }
+    my str $host = $a;
+    my int $port = $default_port;
+    if (substr($a, 0, 1) eq "[") {
+        my int $rb = index($a, "]");
+        if ($rb < 0) { return undef; }
+        $host = substr($a, 1, $rb - 1);
+        if (length($a) > $rb + 2 && substr($a, $rb + 1, 1) eq ":") { $port = int(substr($a, $rb + 2, length($a) - $rb - 2)); }
+    } else {
+        my int $colon = rindex($a, ":");
+        if ($colon > 0 && index($a, ":") == $colon) {
+            $host = substr($a, 0, $colon);
+            my str $ps = substr($a, $colon + 1, length($a) - $colon - 1);
+            if ($ps !~ /^[0-9]+$/) { return undef; }
+            $port = int($ps);
+        }
+    }
+    if (length($host) == 0 || $port <= 0 || $port > 65535) { return undef; }
+    return {"host" => $host, "port" => $port};
+}
+
+func Cannoli_Proxy_addr_text(scalar $p) str {
+    if (exists(%{$p}, "unix")) { return "unix:" . $p->{"unix"}; }
+    return (index("" . $p->{"host"}, ":") >= 0 ? "[" . $p->{"host"} . "]" : "" . $p->{"host"}) . ":" . $p->{"port"};
+}
+
+func Cannoli_Proxy_compile_upstream(str $name, scalar $b, scalar $errors, str $where) scalar {
+    my hash %up = ("name" => $name, "peers" => [], "method" => "round_robin", "health" => undef, "tls" => 0);
+    foreach my scalar $e (@{$b->{"entries"}}) {
+        my str $k = $e->[0];
+        my str $v = "" . $e->[1];
+        my str $at = $where . " line " . $e->[2] . ": ";
+        if ($k eq "server") {
+            my array @w = Cannoli::Edge::words($v);
+            if (scalar(@w) == 0) { push(@{$errors}, $at . "server needs an address"); next; }
+            my scalar $addr = ::parse_addr($w[0], 80);
+            if (!defined($addr)) { push(@{$errors}, $at . "bad server address " . $w[0]); next; }
+            my hash %p = %{$addr};
+            $p{"weight"} = 1;
+            $p{"max_fails"} = 1;
+            $p{"fail_timeout_ms"} = 10000;
+            $p{"backup"} = 0;
+            $p{"down"} = 0;
+            my int $wi = 1;
+            while ($wi < scalar(@w)) {
+                my str $o = $w[$wi];
+                if (index($o, "weight=") == 0) { $p{"weight"} = int(substr($o, 7, length($o) - 7)); }
+                elsif (index($o, "max_fails=") == 0) { $p{"max_fails"} = int(substr($o, 10, length($o) - 10)); }
+                elsif (index($o, "fail_timeout=") == 0) { $p{"fail_timeout_ms"} = Cannoli::Edge::duration_ms(substr($o, 13, length($o) - 13)); }
+                elsif ($o eq "backup") { $p{"backup"} = 1; }
+                elsif ($o eq "down") { $p{"down"} = 1; }
+                else { push(@{$errors}, $at . "unknown server option " . $o); }
+                $wi = $wi + 1;
+            }
+            if ($p{"weight"} < 1) { $p{"weight"} = 1; }
+            $p{"index"} = scalar(@{$up{"peers"}});
+            $p{"key"} = "up|" . $name . "|" . $p{"index"};
+            push(@{$up{"peers"}}, \%p);
+        } elsif ($k eq "least_conn" || $k eq "ip_hash" || $k eq "round_robin") {
+            $up{"method"} = $k;
+        } elsif ($k eq "method") {
+            if ($v ne "least_conn" && $v ne "ip_hash" && $v ne "round_robin") { push(@{$errors}, $at . "method is round_robin, least_conn or ip_hash"); }
+            $up{"method"} = $v;
+        } elsif ($k eq "tls" || $k eq "https") {
+            $up{"tls"} = ($v eq "1" || lc($v) eq "on" || lc($v) eq "yes" || lc($v) eq "true") ? 1 : 0;
+        } elsif ($k eq "health_check") {
+            my array @w = Cannoli::Edge::words($v);
+            my hash %h = ("path" => scalar(@w) > 0 ? $w[0] : "/", "interval_ms" => 5000, "fails" => 2, "passes" => 1, "timeout_ms" => 2000);
+            my int $wi = 1;
+            while ($wi < scalar(@w)) {
+                my str $o = $w[$wi];
+                if (index($o, "interval=") == 0) { $h{"interval_ms"} = Cannoli::Edge::duration_ms(substr($o, 9, length($o) - 9)); }
+                elsif (index($o, "fails=") == 0) { $h{"fails"} = int(substr($o, 6, length($o) - 6)); }
+                elsif (index($o, "passes=") == 0) { $h{"passes"} = int(substr($o, 7, length($o) - 7)); }
+                elsif (index($o, "timeout=") == 0) { $h{"timeout_ms"} = Cannoli::Edge::duration_ms(substr($o, 8, length($o) - 8)); }
+                else { push(@{$errors}, $at . "unknown health_check option " . $o); }
+                $wi = $wi + 1;
+            }
+            if (substr($h{"path"}, 0, 1) ne "/") { push(@{$errors}, $at . "health_check path must start with /"); }
+            $h{"next_ms"} = 0;
+            $up{"health"} = \%h;
+        } else {
+            push(@{$errors}, $at . "unknown upstream setting '" . $k . "'");
+        }
+    }
+    if (scalar(@{$up{"peers"}}) == 0) { push(@{$errors}, $where . ": [upstream " . $name . "] has no server"); }
+    if (scalar(@{$up{"peers"}}) > 64) { push(@{$errors}, $where . ": at most 64 servers per upstream"); }
+    # the weighted order round robin walks through
+    my array @ring = ();
+    foreach my scalar $p (@{$up{"peers"}}) {
+        if ($p->{"backup"} == 1) { next; }
+        my int $w = 0;
+        while ($w < $p->{"weight"}) { push(@ring, $p->{"index"}); $w = $w + 1; }
+    }
+    $up{"ring"} = \@ring;
+    return \%up;
+}
+
+# proxy_pass target "http://NAME[/uri]" or "http://host:port[/uri]"
+func Cannoli_Proxy_parse_target(scalar $edge, str $t) scalar {
+    my int $tls = 0;
+    my str $rest = "";
+    if (index($t, "http://") == 0) { $rest = substr($t, 7, length($t) - 7); }
+    elsif (index($t, "https://") == 0) { $rest = substr($t, 8, length($t) - 8); $tls = 1; }
+    elsif (index($t, "unix:") == 0) { return {"addr" => {"unix" => substr($t, 5, length($t) - 5)}, "uri" => "", "tls" => 0, "label" => $t}; }
+    else { return undef; }
+    my int $slash = index($rest, "/");
+    my str $hostpart = $slash >= 0 ? substr($rest, 0, $slash) : $rest;
+    my str $uri = $slash >= 0 ? substr($rest, $slash, length($rest) - $slash) : "";
+    my hash %tg = ("uri" => $uri, "has_uri" => $slash >= 0 ? 1 : 0, "tls" => $tls, "label" => $hostpart);
+    if (defined($edge) && exists(%{$edge->{"upstreams"}}, $hostpart)) {
+        $tg{"upstream"} = $edge->{"upstreams"}->{$hostpart};
+        if ($tg{"upstream"}->{"tls"} == 1) { $tg{"tls"} = 1; }
+        return \%tg;
+    }
+    my scalar $addr = ::parse_addr($hostpart, $tls == 1 ? 443 : 80);
+    if (!defined($addr)) { return undef; }
+    # a bare word that is no [upstream] is almost always a typo for one
+    if (index($hostpart, ".") < 0 && index($hostpart, ":") < 0 && lc($hostpart) ne "localhost") { return undef; }
+    $tg{"addr"} = $addr;
+    return \%tg;
+}
+
+func Cannoli_Proxy_check_target(scalar $edge, str $t) str {
+    if (index($t, "\$") >= 0) { return ""; }   # resolved per request
+    if (!defined(::parse_target($edge, $t))) { return "proxy_pass: no such [upstream], and not http://host:port or unix:/path: " . $t; }
+    return "";
+}
+
+# ---------------------------------------------------------------------------
+# Choosing a peer
+# ---------------------------------------------------------------------------
+
+func Cannoli_Proxy_peer_usable(scalar $p) int {
+    if ($p->{"down"} == 1) { return 0; }
+    return Cannoli::Server::sb_peer_usable("" . $p->{"key"});
+}
+
+# The peers to try, in order, for this request.
+func Cannoli_Proxy_peer_order(scalar $up, str $client) array {
+    my array @order = ();
+    my scalar $peers = $up->{"peers"};
+    my hash %seen = ();
+    my str $m = $up->{"method"};
+    my scalar $ring = $up->{"ring"};
+    my int $rn = scalar(@{$ring});
+    if ($rn > 0) {
+        my int $start = 0;
+        if ($m eq "ip_hash") {
+            $start = Cannoli::Server::str_hash($client) % $rn;
+        } elsif ($m eq "least_conn") {
+            my int $best = -1;
+            my int $best_c = 0;
+            foreach my scalar $p (@{$peers}) {
+                if ($p->{"backup"} == 1 || ::peer_usable($p) == 0) { next; }
+                my int $c = int(Cannoli::Server::sb_peer_conns("" . $p->{"key"}) * 1000 / $p->{"weight"});
+                if ($best < 0 || $c < $best_c) { $best = $p->{"index"}; $best_c = $c; }
+            }
+            if ($best >= 0) { push(@order, $peers->[$best]); $seen{"" . $best} = 1; }
+            $start = Cannoli::Server::sb_counter("rr|" . $up->{"name"}) % $rn;
+        } else {
+            $start = Cannoli::Server::sb_counter("rr|" . $up->{"name"}) % $rn;
+        }
+        my int $i = 0;
+        while ($i < $rn) {
+            my int $idx = $ring->[($start + $i) % $rn];
+            if (!exists(%seen, "" . $idx) && ::peer_usable($peers->[$idx]) == 1) {
+                push(@order, $peers->[$idx]);
+                $seen{"" . $idx} = 1;
+            }
+            $i = $i + 1;
+        }
+    }
+    foreach my scalar $p (@{$peers}) {
+        if ($p->{"backup"} == 1 && ::peer_usable($p) == 1) { push(@order, $p); }
+    }
+    if (scalar(@order) == 0) {
+        # everything is marked down: try the primaries anyway (as nginx does)
+        foreach my scalar $p (@{$peers}) { if ($p->{"backup"} == 0 && $p->{"down"} == 0) { push(@order, $p); } }
+    }
+    return @order;
+}
+
+# ---------------------------------------------------------------------------
+# Connections to upstreams
+# ---------------------------------------------------------------------------
+
+# Connect within $timeout_ms. Returns a conn hash (as the server's
+# connection layer uses) or undef. $tlsopt (for $tls = 1): {"verify" => 1,
+# "name" => SNI and the name to verify, "ca" => trusted CA file}. The TLS
+# handshake is non-blocking: a loop worker parks while it runs.
+func Cannoli_Proxy_connect(scalar $addr, int $tls, int $timeout_ms, scalar $tlsopt = undef) scalar {
+    if (exists(%{$addr}, "unix")) {
+        my scalar $us = core::unix_client("" . $addr->{"unix"});
+        if (!defined($us)) { return undef; }
+        core::socket_set_nonblocking($us, 1);
+        return Cannoli::Server::plain_conn($us);
+    }
+    my int $deadline = core::mono_ms() + $timeout_ms;
+    my scalar $sock = Async::Task::connect("" . $addr->{"host"}, $addr->{"port"}, $timeout_ms);
+    if (!defined($sock)) { return undef; }
+    core::socket_set_nonblocking($sock, 1);
+    if ($tls == 0) { return Cannoli::Server::plain_conn($sock); }
+
+    my int $verify = (defined($tlsopt) && exists(%{$tlsopt}, "verify")) ? $tlsopt->{"verify"} : 0;
+    my str $name = (defined($tlsopt) && exists(%{$tlsopt}, "name") && length("" . $tlsopt->{"name"}) > 0) ? ("" . $tlsopt->{"name"}) : ("" . $addr->{"host"});
+    my str $ca = (defined($tlsopt) && exists(%{$tlsopt}, "ca")) ? ("" . $tlsopt->{"ca"}) : "";
+    my int $fd = core::socket_fd($sock);
+    my int $sc = ssl::attach_fd($fd, $verify, $name);
+    if ($sc == 0) { core::socket_close($sock); return undef; }
+    if (length($ca) > 0) {
+        my str $ca_err = Cannoli::TLS::trust_file($sc, $ca);
+        if (length($ca_err) > 0) { Cannoli::Log::error("proxy_ssl_trusted_certificate: " . $ca_err); ssl::close($sc); core::socket_close($sock); return undef; }
+    }
+    while (1) {
+        my int $st = ssl::handshake_step($sc);
+        if ($st == 0) { last; }
+        my int $left = $deadline - core::mono_ms();
+        if ($st < 0 || $left <= 0) {
+            if ($st < 0) { Cannoli::Log::warn("TLS to upstream " . ::addr_text($addr) . " failed" . ($verify == 1 ? " (certificate verification for " . $name . ")" : "")); }
+            ssl::close($sc);
+            core::socket_close($sock);
+            return undef;
+        }
+        Cannoli::Server::wait_fd($fd, $st == 2 ? "w" : "r", $left);
+    }
+    my scalar $tc = Cannoli::Server::tls_conn(undef, $sc);
+    $tc->{"sock"} = $sock;      # the TLS session borrows the socket's fd
+    return $tc;
+}
+
+func Cannoli_Proxy_close(scalar $conn) void {
+    if (!defined($conn)) { return; }
+    if ($conn->{"tls"} == 1) {
+        Cannoli::TLS::close_conn($conn->{"ssl"});
+        if (defined($conn->{"sock"})) { core::socket_close($conn->{"sock"}); }
+        return;
+    }
+    core::socket_close($conn->{"sock"});
+}
+
+# Half-close: no more data from us on this connection (TCP only).
+func Cannoli_Proxy_shutdown_write(scalar $conn) void {
+    if ($conn->{"tls"} == 1) { return; }
+    my int $fd = $conn->{"fd"};
+    __C__ { shutdown((int)strada_to_int(fd), SHUT_WR); }
+}
+
+# Wait until either fd is readable, or $ms passes (1 = something ready).
+func Cannoli_Proxy_wait2(int $a, int $b, int $ms) int {
+    my scalar $set = -1;
+    __C__ { set = strada_new_int(px_set_new((int)strada_to_int(a), (int)strada_to_int(b))); }
+    if ($set >= 0) {
+        my int $r = core::coro_yield_io($set, "r", $ms);
+        if ($r > 0 || $r == 0) {
+            __C__ { close((int)strada_to_int(set)); }
+            if ($r > 0) { return 1; }
+            # 0: outside a green task: poll both
+        } else {
+            __C__ { close((int)strada_to_int(set)); }
+        }
+    }
+    my scalar $pa = {"fd" => $a, "events" => 1};
+    my scalar $pb = {"fd" => $b, "events" => 1};
+    return core::poll([$pa, $pb], $ms) > 0 ? 1 : 0;
+}
+
+# Receive with the read timeout in one-second slices, touching the
+# stuck-worker watchdog between them (a slow upstream is progress).
+func Cannoli_Proxy_recv(scalar $server_ref, scalar $conn, int $timeout_ms) str {
+    my int $deadline = core::mono_ms() + $timeout_ms;
+    while (1) {
+        my int $slice = core::mono_ms() + 1000;
+        if ($slice > $deadline) { $slice = $deadline; }
+        my str $d = Cannoli::Server::conn_recv($server_ref, $conn, $slice);
+        if (core::byte_length($d) > 0) { return $d; }
+        if ($conn->{"timed_out"} == 0) { return ""; }      # closed
+        Cannoli::Server::touch();
+        if (core::mono_ms() >= $deadline) { $conn->{"timed_out"} = 1; return ""; }
+    }
+    return "";
+}
+
+# ---------------------------------------------------------------------------
+# HTTP proxying
+# ---------------------------------------------------------------------------
+
+my array @g_hop = ("connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host", "expect");
+my array @g_hop_res = ("connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
+                      "date", "server", "x-accel-redirect", "x-accel-buffering", "x-accel-limit-rate", "x-accel-charset", "x-accel-expires");
+
+func Cannoli_Proxy_in_list(str $x, scalar $list) int {
+    foreach my str $y (@{$list}) { if ($x eq $y) { return 1; } }
+    return 0;
+}
+
+# The request line and headers sent upstream.
+func Cannoli_Proxy_request_head(scalar $ctx, scalar $loc, scalar $tg, str $host_header, int $websocket) str {
+    my scalar $req = $ctx->{"req"};
+    my str $path = "" . $req->{"path"};
+    my str $qs = defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : "";
+    my str $target = $path;
+    if ($tg->{"has_uri"} == 1 && $loc->{"match"} ne "regex") {
+        # the location's prefix is replaced by the URI in proxy_pass
+        my str $pfx = "" . $loc->{"pattern"};
+        my str $tail = length($path) >= length($pfx) ? substr($path, length($pfx), length($path) - length($pfx)) : "";
+        $target = $tg->{"uri"} . $tail;
+    } elsif ($tg->{"has_uri"} == 1) {
+        $target = $tg->{"uri"};
+    }
+    if (length($target) == 0) { $target = "/"; }
+    if (length($qs) > 0) { $target = $target . "?" . $qs; }
+    $target = Cannoli::Edge::safe_uri($target);
+    my hash %set = ();
+    my array @order = ();
+    foreach my scalar $h (@{$loc->{"proxy_headers"}}) {
+        my str $n = lc($h->[0]);
+        if (!exists(%set, $n)) { push(@order, $h->[0]); }
+        $set{$n} = ::header_value(Cannoli::Edge::expand($ctx, $h->[1]));
+    }
+    my str $head = $req->{"method"} . " " . $target . " HTTP/1.1\r\n";
+    $head = $head . "Host: " . (exists(%set, "host") ? $set{"host"} : $host_header) . "\r\n";
+    my scalar $hdrs = $req->{"headers"};
+    foreach my str $hn (keys(%{$hdrs})) {
+        my str $l = lc($hn);
+        if (::in_list($l, \@g_hop) == 1 || exists(%set, $l)) { next; }
+        if ($l eq "x-forwarded-for" || $l eq "x-real-ip" || $l eq "x-forwarded-proto" || $l eq "x-forwarded-host") { next; }
+        $head = $head . $hn . ": " . ::header_value("" . $hdrs->{$hn}) . "\r\n";
+    }
+    my str $client = "" . ($req->{"remote_addr"} // "");
+    my str $xff = Cannoli::Request::get_header(%{$req}, "X-Forwarded-For");
+    if (!exists(%set, "x-forwarded-for")) { $head = $head . "X-Forwarded-For: " . (length($xff) > 0 ? ::header_value($xff) . ", " : "") . $client . "\r\n"; }
+    if (!exists(%set, "x-real-ip")) { $head = $head . "X-Real-IP: " . $client . "\r\n"; }
+    if (!exists(%set, "x-forwarded-proto")) { $head = $head . "X-Forwarded-Proto: " . ($req->{"scheme"} // "http") . "\r\n"; }
+    if (!exists(%set, "x-forwarded-host")) { $head = $head . "X-Forwarded-Host: " . ::header_value(Cannoli::Request::get_header(%{$req}, "Host")) . "\r\n"; }
+    foreach my str $on (@order) {
+        my str $v = $set{lc($on)};
+        if (lc($on) eq "host" || length($v) == 0) { next; }     # an empty value removes the header
+        $head = $head . $on . ": " . $v . "\r\n";
+    }
+    if ($websocket == 1) {
+        $head = $head . "Connection: Upgrade\r\nUpgrade: " . ::header_value(Cannoli::Request::get_header(%{$req}, "Upgrade")) . "\r\n";
+    } else {
+        my str $body = defined($req->{"body"}) ? ("" . $req->{"body"}) : "";
+        if (core::byte_length($body) > 0 || $req->{"method"} eq "POST" || $req->{"method"} eq "PUT" || $req->{"method"} eq "PATCH") {
+            $head = $head . "Content-Length: " . core::byte_length($body) . "\r\n";
+        }
+        $head = $head . "Connection: close\r\n";
+    }
+    return $head . "\r\n";
+}
+
+func Cannoli_Proxy_header_value(str $v) str {
+    $v =~ s/[\r\n\x00]//g;
+    return $v;
+}
+
+# Parse an upstream response head ("HTTP/1.1 200 OK\r\n...\r\n\r\n"):
+# {"status", "reason", "headers" => [[name, value], ...]} or undef.
+func Cannoli_Proxy_parse_response_head(str $head) scalar {
+    my array @lines = split("\r\n", $head);
+    if (scalar(@lines) == 0) { return undef; }
+    my str $sl = $lines[0];
+    if ($sl !~ /^HTTP\/1\.[01] [0-9]{3}( .*)?$/) { return undef; }
+    my hash %r = ();
+    $r{"status"} = int(substr($sl, 9, 3));
+    $r{"reason"} = length($sl) > 13 ? substr($sl, 13, length($sl) - 13) : "";
+    my array @h = ();
+    my int $i = 1;
+    while ($i < scalar(@lines)) {
+        my str $l = $lines[$i];
+        $i = $i + 1;
+        if (length($l) == 0) { next; }
+        my int $colon = index($l, ":");
+        if ($colon <= 0) { return undef; }
+        my str $n = substr($l, 0, $colon);
+        if (Cannoli::Server::is_token($n) == 0) { return undef; }
+        my str $v = trim(substr($l, $colon + 1, length($l) - $colon - 1));
+        if ($v =~ /[\x00-\x08\x0a-\x1f\x7f]/) { return undef; }
+        push(@h, [$n, $v]);
+    }
+    $r{"headers"} = \@h;
+    return \%r;
+}
+
+func Cannoli_Proxy_rh(scalar $rh, str $name) str {
+    foreach my scalar $h (@{$rh->{"headers"}}) { if (lc($h->[0]) eq $name) { return $h->[1]; } }
+    return "";
+}
+
+# Incremental chunked decoder for upstream bodies. Feed bytes, get decoded
+# bytes back; $st->{"done"} is 1 after the last chunk, "bad" on bad input.
+func Cannoli_Proxy_dechunk(scalar $st, str $data) str {
+    $st->{"buf"} = $st->{"buf"} . $data;
+    my str $buf = $st->{"buf"};
+    my str $out = "";
+    my int $pos = 0;
+    my int $n = core::byte_length($buf);
+    while ($pos < $n && $st->{"done"} == 0) {
+        if ($st->{"left"} > 0) {
+            my int $take = $n - $pos;
+            if ($take > $st->{"left"}) { $take = $st->{"left"}; }
+            $out = $out . core::byte_substr($buf, $pos, $take);
+            $pos = $pos + $take;
+            $st->{"left"} = $st->{"left"} - $take;
+            if ($st->{"left"} == 0) { $st->{"crlf"} = 1; }
+            next;
+        }
+        my int $eol = index(core::byte_substr($buf, $pos, $n - $pos), "\r\n");
+        if ($eol < 0) {
+            if ($n - $pos > 4096) { $st->{"bad"} = 1; }
+            last;
+        }
+        my str $line = core::byte_substr($buf, $pos, $eol);
+        $pos = $pos + $eol + 2;
+        if ($st->{"crlf"} == 1) {
+            if (length($line) != 0) { $st->{"bad"} = 1; last; }
+            $st->{"crlf"} = 0;
+            next;
+        }
+        if ($st->{"trailers"} == 1) {
+            if (length($line) == 0) { $st->{"done"} = 1; }
+            next;
+        }
+        my int $semi = index($line, ";");
+        my str $hex = trim($semi >= 0 ? substr($line, 0, $semi) : $line);
+        if ($hex !~ /^[0-9a-fA-F]{1,15}$/) { $st->{"bad"} = 1; last; }
+        my int $size = hex($hex);
+        if ($size == 0) { $st->{"trailers"} = 1; next; }
+        $st->{"left"} = $size;
+    }
+    $st->{"buf"} = core::byte_substr($buf, $pos, $n - $pos);
+    return $out;
+}
+
+# The response headers passed on to the client.
+func Cannoli_Proxy_client_headers(hash %res, scalar $rh, scalar $loc) hash {
+    my hash %seen = ();
+    foreach my scalar $h (@{$rh->{"headers"}}) {
+        my str $l = lc($h->[0]);
+        if (::in_list($l, \@g_hop_res) == 1 || ::in_list($l, $loc->{"proxy_hide"}) == 1) { next; }
+        if (exists(%seen, $l)) { Cannoli::Response::add_header(%res, $h->[0], $h->[1]); }
+        else { Cannoli::Response::header(%res, $h->[0], $h->[1]); $seen{$l} = 1; }
+    }
+    return %res;
+}
+
+# Relay a connection both ways (an upgraded WebSocket, a [stream]). When
+# one side finishes sending, the other is told (TCP half-close) and the
+# relay goes on in the other direction until it finishes too, so
+# request/response protocols that close their sending side early work.
+func Cannoli_Proxy_tunnel(scalar $server_ref, scalar $client, scalar $up, str $pending_up, str $pending_client, int $idle_ms) void {
+    Cannoli::Server::long_lived($server_ref);
+    if (core::byte_length($pending_up) > 0 && Cannoli::Server::conn_send($server_ref, $client, $pending_up) == 0) { return; }
+    if (core::byte_length($pending_client) > 0 && Cannoli::Server::conn_send($server_ref, $up, $pending_client) == 0) { return; }
+    my int $last = core::mono_ms();
+    my array @open = (1, 1);      # 0: client -> up still sending; 1: up -> client
+    while ($open[0] == 1 || $open[1] == 1) {
+        if (Cannoli::Server::is_draining() == 1) { return; }
+        my int $wa = $open[0] == 1 ? $client->{"fd"} : $up->{"fd"};
+        my int $wb = $open[1] == 1 ? $up->{"fd"} : $client->{"fd"};
+        ::wait2($wa, $wb, 1000);
+        my int $moved = 0;
+        foreach my int $dir (0, 1) {
+            if ($open[$dir] == 0) { next; }
+            my scalar $from = $dir == 0 ? $client : $up;
+            my scalar $to = $dir == 0 ? $up : $client;
+            # (wait2 already waited; just see what is there)
+            my str $d = Cannoli::Server::conn_recv($server_ref, $from, core::mono_ms() + 1);
+            if (core::byte_length($d) > 0) {
+                if (Cannoli::Server::conn_send($server_ref, $to, $d) == 0) { return; }
+                $moved = 1;
+            } elsif ($from->{"timed_out"} == 0) {
+                # that side is done sending: pass the end on, keep the other way
+                $open[$dir] = 0;
+                if ($from->{"tls"} == 1 || $to->{"tls"} == 1) { return; }   # no half-close in TLS
+                ::shutdown_write($to);
+                $moved = 1;
+            }
+        }
+        if ($moved == 1) { $last = core::mono_ms(); }
+        elsif (core::mono_ms() - $last > $idle_ms) { return; }
+    }
+}
+
+# Fetch from one peer. Returns {"ok" => 1, "result" => dispatch result}
+# or {"ok" => 0, "retry" => 1|0, "why" => ...}.
+func Cannoli_Proxy_try_peer(scalar $server_ref, scalar $ctx, scalar $loc, scalar $tg, scalar $addr, str $host_header, scalar $cache) scalar {
+    my scalar $req = $ctx->{"req"};
+    my int $ct = exists(%{$loc}, "proxy_connect_timeout") ? $loc->{"proxy_connect_timeout"} : 10000;
+    my int $rt = exists(%{$loc}, "proxy_read_timeout") ? $loc->{"proxy_read_timeout"} : 60000;
+    my int $t0 = core::mono_ms();
+    my scalar $up = ::connect($addr, $tg->{"tls"}, $ct, ::tls_options($loc, $tg, $host_header));
+    if (!defined($up)) { return {"ok" => 0, "retry" => 1, "why" => "connect"}; }
+    my str $ws_hdr = lc(Cannoli::Request::get_header(%{$req}, "Upgrade"));
+    my int $websocket = ($ws_hdr eq "websocket" && exists(%{$req}, "_conn") && (!exists(%{$loc}, "proxy_websocket") || $loc->{"proxy_websocket"} == 1)) ? 1 : 0;
+    my str $out = ::request_head($ctx, $loc, $tg, $host_header, $websocket);
+    if (!defined($out)) { ::close($up); return {"ok" => 0, "retry" => 0, "why" => "bad request target"}; }
+    if ($websocket == 0 && defined($req->{"body"})) { $out = $out . $req->{"body"}; }
+    if (Cannoli::Server::conn_send($server_ref, $up, $out) == 0) { ::close($up); return {"ok" => 0, "retry" => 1, "why" => "send"}; }
+
+    # response head
+    my str $buf = "";
+    my int $hend = -1;
+    while ($hend < 0) {
+        my str $d = ::recv($server_ref, $up, $rt);
+        if (core::byte_length($d) == 0) {
+            ::close($up);
+            my int $idem = ($req->{"method"} eq "GET" || $req->{"method"} eq "HEAD" || $req->{"method"} eq "OPTIONS") ? 1 : 0;
+            return {"ok" => 0, "retry" => $idem, "why" => $up->{"timed_out"} == 1 ? "timeout" : "closed"};
+        }
+        $buf = $buf . $d;
+        $hend = index($buf, "\r\n\r\n");
+        if ($hend < 0 && core::byte_length($buf) > 65536) { ::close($up); return {"ok" => 0, "retry" => 0, "why" => "header too large"}; }
+        if ($hend >= 0) {
+            # 1xx informational responses (except 101) are skipped
+            my str $code = core::byte_length($buf) >= 12 ? core::byte_substr($buf, 9, 3) : "";
+            if ($code =~ /^1[0-9][0-9]$/ && $code ne "101") {
+                $buf = core::byte_substr($buf, $hend + 4, core::byte_length($buf) - $hend - 4);
+                $hend = index($buf, "\r\n\r\n");
+            }
+        }
+    }
+    my scalar $rh = ::parse_response_head(core::byte_substr($buf, 0, $hend));
+    if (!defined($rh)) { ::close($up); return {"ok" => 0, "retry" => 0, "why" => "bad response"}; }
+    my str $rest = core::byte_substr($buf, $hend + 4, core::byte_length($buf) - $hend - 4);
+    my hash %info = ("upstream_addr" => ::addr_text($addr), "upstream_status" => "" . $rh->{"status"});
+
+    if ($rh->{"status"} == 101 && $websocket == 1) {
+        my scalar $client = $req->{"_conn"};
+        my str $h101 = "HTTP/1.1 101 Switching Protocols\r\n";
+        foreach my scalar $h (@{$rh->{"headers"}}) { $h101 = $h101 . $h->[0] . ": " . $h->[1] . "\r\n"; }
+        $h101 = $h101 . "\r\n";
+        if (Cannoli::Server::conn_send($server_ref, $client, $h101) == 1) {
+            my str $already = defined($req->{"_conn_buffer"}) ? ("" . $req->{"_conn_buffer"}) : "";
+            ::tunnel($server_ref, $client, $up, $rest, $already, exists(%{$loc}, "proxy_read_timeout") ? $loc->{"proxy_read_timeout"} : 3600000);
+        }
+        ::close($up);
+        my hash %ws = Cannoli::Response::sent(101);
+        $ws{"_upstream"} = \%info;
+        return {"ok" => 1, "result" => {"res" => \%ws}};
+    }
+
+    my int $no_body = ($req->{"method"} eq "HEAD" || $rh->{"status"} == 204 || $rh->{"status"} == 304 || $rh->{"status"} < 200) ? 1 : 0;
+    my str $cl_s = ::rh($rh, "content-length");
+    my int $chunked = index(lc(::rh($rh, "transfer-encoding")), "chunked") >= 0 ? 1 : 0;
+    my int $length = ($chunked == 0 && $cl_s =~ /^[0-9]+$/) ? int($cl_s) : -1;
+    my scalar $st = {"buf" => "", "left" => 0, "crlf" => 0, "trailers" => 0, "done" => 0, "bad" => 0};
+    my int $buffer_max = 1048576;
+    my int $can_stream = exists(%{$req}, "_conn") ? 1 : 0;
+
+    my hash %res = ();
+    %res = Cannoli::Response::new();
+    Cannoli::Response::status(%res, $rh->{"status"});
+    %res = ::client_headers(%res, $rh, $loc);
+    if ($no_body == 1 && $length >= 0 && $rh->{"status"} != 304 && $rh->{"status"} != 204) {
+        # HEAD: the upstream's length describes the body a GET would get
+        Cannoli::Response::header(%res, "Content-Length", "" . $length);
+    }
+    my str $body = "";
+    my int $got = 0;
+    my int $streaming = 0;
+    my int $complete = $no_body;
+    my int $sent_bytes = 0;
+    my int $cache_ok = defined($cache) ? 1 : 0;
+    my str $cache_body = "";
+
+    my str $piece = $rest;
+    while (1) {
+        if ($complete == 0 && core::byte_length($piece) > 0) {
+            my str $data = $piece;
+            if ($chunked == 1) {
+                $data = ::dechunk($st, $piece);
+                if ($st->{"bad"} == 1) { ::close($up); return {"ok" => 0, "retry" => 0, "why" => "bad chunked body"}; }
+                if ($st->{"done"} == 1) { $complete = 1; }
+            } elsif ($length >= 0) {
+                my int $want = $length - $got;
+                if (core::byte_length($data) > $want) { $data = core::byte_substr($data, 0, $want); }
+            }
+            $got = $got + core::byte_length($data);
+            if ($length >= 0 && $got >= $length) { $complete = 1; }
+            if ($cache_ok == 1) {
+                if (core::byte_length($cache_body) + core::byte_length($data) > Cannoli::Proxy::cache_item_max()) { $cache_ok = 0; $cache_body = ""; }
+                else { $cache_body = $cache_body . $data; }
+            }
+            if ($streaming == 1) {
+                if (Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, $length >= 0 ? $data : Cannoli::Response::to_hex(core::byte_length($data)) . "\r\n" . $data . "\r\n") == 0) {
+                    ::close($up);
+                    return {"ok" => 1, "result" => {"res" => ::streamed(%res, $sent_bytes, \%info)}};
+                }
+                $sent_bytes = $sent_bytes + core::byte_length($data);
+                Cannoli::Server::touch();
+            } else {
+                $body = $body . $data;
+                if ($can_stream == 1 && core::byte_length($body) > $buffer_max) {
+                    # too big to hold: send what we have and stream the rest
+                    $streaming = 1;
+                    my hash %hres = %res;
+                    if ($length >= 0) { Cannoli::Response::header(%hres, "Content-Length", "" . $length); }
+                    else { Cannoli::Response::header(%hres, "Transfer-Encoding", "chunked"); }
+                    %hres = Cannoli::Edge::finish($ctx, %hres);
+                    Cannoli::Server::stream_headers($server_ref, %hres, "" . ($req->{"request_id"} // ""));
+                    my str $first = Cannoli::Response::build_headers(%hres) . ($length >= 0 ? $body : Cannoli::Response::to_hex(core::byte_length($body)) . "\r\n" . $body . "\r\n");
+                    if (Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, $first) == 0) { ::close($up); return {"ok" => 1, "result" => {"res" => ::streamed(%res, 0, \%info)}}; }
+                    $sent_bytes = core::byte_length($body);
+                    $body = "";
+                }
+            }
+        }
+        if ($complete == 1) { last; }
+        my str $more = ::recv($server_ref, $up, $rt);
+        if (core::byte_length($more) == 0) {
+            if ($length < 0 && $chunked == 0 && $up->{"timed_out"} == 0) { $complete = 1; last; }   # close-delimited body ends
+            ::close($up);
+            Cannoli::Log::warn("upstream " . ::addr_text($addr) . " " . ($up->{"timed_out"} == 1 ? "timed out" : "closed early") . " for " . $req->{"uri"});
+            if ($streaming == 1) { return {"ok" => 1, "result" => {"res" => ::streamed(%res, $sent_bytes, \%info)}}; }
+            return {"ok" => 0, "retry" => 0, "why" => "truncated"};
+        }
+        $piece = $more;
+    }
+    ::close($up);
+    $info{"upstream_response_time"} = sprintf("%.3f", (core::mono_ms() - $t0) / 1000.0);
+    if ($streaming == 1) {
+        if ($length < 0) { Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, "0\r\n\r\n"); }
+        return {"ok" => 1, "result" => {"res" => ::streamed(%res, $sent_bytes, \%info)}};
+    }
+    Cannoli::Response::body(%res, $body);
+    $res{"_upstream"} = \%info;
+    if ($cache_ok == 1 && defined($cache)) { ::cache_store($ctx, $loc, $cache, \%res, $rh); }
+    return {"ok" => 1, "result" => {"res" => \%res}};
+}
+
+# TLS options for a proxied connection: proxy_ssl_verify (off by default,
+# as in nginx: upstream pools are usually addressed by IP),
+# proxy_ssl_name (default: the upstream's name, or the host in
+# proxy_pass), proxy_ssl_trusted_certificate (default: the system CAs).
+func Cannoli_Proxy_tls_options(scalar $loc, scalar $tg, str $host_header) scalar {
+    my hash %o = ();
+    $o{"verify"} = (exists(%{$loc}, "proxy_ssl_verify") && $loc->{"proxy_ssl_verify"} == 1) ? 1 : 0;
+    my str $name = exists(%{$loc}, "proxy_ssl_name") ? ("" . $loc->{"proxy_ssl_name"}) : $host_header;
+    my int $colon = rindex($name, ":");
+    if ($colon > 0 && substr($name, 0, 1) ne "[" && index($name, ":") == $colon) { $name = substr($name, 0, $colon); }
+    $o{"name"} = $name;
+    if (exists(%{$loc}, "proxy_ssl_trusted_certificate")) { $o{"ca"} = "" . $loc->{"proxy_ssl_trusted_certificate"}; }
+    return \%o;
+}
+
+func Cannoli_Proxy_streamed(hash %res, int $bytes, scalar $info) hash {
+    my hash %s = Cannoli::Response::sent($res{"status"});
+    $s{"_bytes"} = $bytes;
+    $s{"_upstream"} = $info;
+    return %s;
+}
+
+func Cannoli_Proxy_bad_gateway(int $code, scalar $info) scalar {
+    my hash %r = Cannoli::Response::error_page($code, $code == 504 ? "Gateway Timeout" : "Bad Gateway");
+    $r{"_upstream"} = $info;
+    return {"res" => \%r};
+}
+
+# location handler: proxy_pass
+func Cannoli_Proxy_http(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
+    my scalar $edge = $ctx->{"edge"};
+    my str $target = Cannoli::Edge::expand($ctx, "" . $loc->{"proxy_pass"});
+    my scalar $tg = ::parse_target($edge, $target);
+    if (!defined($tg)) {
+        Cannoli::Log::error("proxy_pass: bad target " . $target);
+        return ::bad_gateway(502, {"upstream_addr" => "-"});
+    }
+    my scalar $req = $ctx->{"req"};
+    # cache: purge, lookup, lock
+    my scalar $cache = undef;
+    my int $locked = 0;
+    if (exists(%{$loc}, "proxy_cache")) {
+        $cache = $edge->{"caches"}->{$loc->{"proxy_cache"}};
+        if ($req->{"method"} eq "PURGE") {
+            if (exists(%{$loc}, "proxy_cache_purge") && $loc->{"proxy_cache_purge"} == 1) { return ::cache_purge($ctx, $loc, $cache); }
+            my hash %r405 = Cannoli::Response::method_not_allowed("GET, HEAD, POST");
+            return {"res" => \%r405};
+        }
+        my scalar $hit = ::cache_lookup($ctx, $loc, $cache);
+        if (defined($hit)) { return $hit; }
+        if (!defined($ctx->{"cache_key"})) { $cache = undef; }    # not cacheable
+    }
+    my scalar $stale_on = exists(%{$loc}, "stale") ? $loc->{"stale"} : {};
+    if (defined($cache) && exists(%{$loc}, "proxy_cache_lock") && $loc->{"proxy_cache_lock"} == 1) {
+        my int $lt = exists(%{$loc}, "proxy_cache_lock_timeout") ? $loc->{"proxy_cache_lock_timeout"} : 5000;
+        if (::cache_lock("" . $ctx->{"cache_file"}, $lt) == 1) {
+            $locked = 1;
+        } elsif (defined($ctx->{"stale"}) && exists(%{$stale_on}, "updating")) {
+            return ::serve_stale($ctx, "UPDATING");
+        } else {
+            # another request is fetching this: wait for its answer
+            my int $until = core::mono_ms() + $lt;
+            while (core::mono_ms() < $until) {
+                ::pause($server_ref, 50);
+                my scalar $again = ::cache_lookup($ctx, $loc, $cache);
+                if (defined($again)) { return $again; }
+                if (::cache_lock("" . $ctx->{"cache_file"}, $lt) == 1) { $locked = 1; last; }
+            }
+            if ($locked == 0) { $cache = undef; }   # fetch it ourselves, uncached
+        }
+    }
+    my scalar $result = undef;
+    try {
+        $result = ::http_fetch($server_ref, $ctx, $loc, $tg, $cache);
+    } catch ($fe) {
+        if ($locked == 1) { ::cache_unlock("" . $ctx->{"cache_file"}); }
+        throw $fe;
+    }
+    if ($locked == 1) { ::cache_unlock("" . $ctx->{"cache_file"}); }
+    # proxy_cache_use_stale: error / timeout / http_5xx
+    if (defined($ctx->{"stale"})) {
+        my int $st = $result->{"res"}->{"status"} + 0;
+        my str $why = defined($result->{"why"}) ? ("" . $result->{"why"}) : "";
+        if ((exists(%{$stale_on}, "error") && $result->{"failed"} == 1 && $why ne "timeout")
+            || (exists(%{$stale_on}, "timeout") && $why eq "timeout")
+            || exists(%{$stale_on}, "http_" . $st)) {
+            return ::serve_stale($ctx, "STALE");
+        }
+    }
+    return $result;
+}
+
+func Cannoli_Proxy_http_fetch(scalar $server_ref, scalar $ctx, scalar $loc, scalar $tg, scalar $cache) scalar {
+    my scalar $req = $ctx->{"req"};
+    my str $client = "" . ($req->{"remote_addr"} // "");
+    if (exists(%{$tg}, "addr")) {
+        my str $hh = $tg->{"label"};
+        my scalar $r = ::try_peer($server_ref, $ctx, $loc, $tg, $tg->{"addr"}, $hh, $cache);
+        if ($r->{"ok"} == 1) { return $r->{"result"}; }
+        Cannoli::Log::warn("proxy to " . $hh . " failed (" . $r->{"why"} . ") for " . $req->{"uri"});
+        my scalar $bg = ::bad_gateway($r->{"why"} eq "timeout" ? 504 : 502, {"upstream_addr" => $hh});
+        $bg->{"failed"} = 1;
+        $bg->{"why"} = $r->{"why"};
+        return $bg;
+    }
+    my scalar $up = $tg->{"upstream"};
+    my array @order = ::peer_order($up, $client);
+    my int $tries = exists(%{$loc}, "proxy_next_upstream_tries") ? int($loc->{"proxy_next_upstream_tries"}) : 0;
+    if ($tries <= 0) { $tries = scalar(@order); }
+    my str $last_why = "no live upstream";
+    my str $tried = "";
+    my int $n = 0;
+    foreach my scalar $p (@order) {
+        if ($n >= $tries) { last; }
+        $n = $n + 1;
+        Cannoli::Server::sb_peer_conn("" . $p->{"key"}, 1);
+        my scalar $r = undef;
+        try {
+            $r = ::try_peer($server_ref, $ctx, $loc, $tg, $p, $up->{"name"}, $cache);
+        } catch ($pe) {
+            Cannoli::Server::sb_peer_conn("" . $p->{"key"}, -1);
+            throw $pe;
+        }
+        Cannoli::Server::sb_peer_conn("" . $p->{"key"}, -1);
+        $tried = $tried . (length($tried) > 0 ? ", " : "") . ::addr_text($p);
+        if ($r->{"ok"} == 1) {
+            Cannoli::Server::sb_peer_ok("" . $p->{"key"});
+            my scalar $res = $r->{"result"}->{"res"};
+            if (exists(%{$res}, "_upstream")) { $res->{"_upstream"}->{"upstream_addr"} = $tried; }
+            return $r->{"result"};
+        }
+        $last_why = $r->{"why"};
+        Cannoli::Server::sb_peer_fail("" . $p->{"key"}, $p->{"max_fails"}, $p->{"fail_timeout_ms"});
+        Cannoli::Log::warn("upstream " . $up->{"name"} . " peer " . ::addr_text($p) . " failed (" . $last_why . ") for " . $req->{"uri"});
+        if ($r->{"retry"} == 0) { last; }
+    }
+    my scalar $bgw = ::bad_gateway($last_why eq "timeout" ? 504 : 502, {"upstream_addr" => length($tried) > 0 ? $tried : "-"});
+    $bgw->{"failed"} = 1;
+    $bgw->{"why"} = $last_why;
+    return $bgw;
+}
+
+# ---------------------------------------------------------------------------
+# Active health checks (run by the master, see Cannoli::Server::housekeeping)
+# ---------------------------------------------------------------------------
+
+func Cannoli_Proxy_health_tick(scalar $edge) void {
+    if (!defined($edge)) { return; }
+    my int $now = core::mono_ms();
+    foreach my str $name (keys(%{$edge->{"upstreams"}})) {
+        my scalar $up = $edge->{"upstreams"}->{$name};
+        my scalar $h = $up->{"health"};
+        if (!defined($h) || $now < $h->{"next_ms"}) { next; }
+        $h->{"next_ms"} = $now + $h->{"interval_ms"};
+        foreach my scalar $p (@{$up->{"peers"}}) {
+            if ($p->{"down"} == 1) { next; }
+            my int $ok = ::health_probe($up, $p, $h);
+            Cannoli::Server::sb_peer_health("" . $p->{"key"}, $ok, $h->{"fails"}, $h->{"passes"});
+        }
+    }
+}
+
+func Cannoli_Proxy_health_probe(scalar $up, scalar $p, scalar $h) int {
+    my scalar $c = ::connect($p, $up->{"tls"}, $h->{"timeout_ms"});
+    if (!defined($c)) { return 0; }
+    my str $rq = "GET " . $h->{"path"} . " HTTP/1.1\r\nHost: " . $up->{"name"} . "\r\nUser-Agent: Cannoli health check\r\nConnection: close\r\n\r\n";
+    my int $ok = 0;
+    if (Cannoli::Server::conn_send({"write_timeout" => int($h->{"timeout_ms"} / 1000) + 1}, $c, $rq) == 1) {
+        my str $d = Cannoli::Server::conn_recv({}, $c, core::mono_ms() + $h->{"timeout_ms"});
+        if (core::byte_length($d) >= 12 && core::byte_substr($d, 0, 5) eq "HTTP/") {
+            my str $code = core::byte_substr($d, 9, 1);
+            if ($code eq "2" || $code eq "3") { $ok = 1; }
+        }
+    }
+    ::close($c);
+    return $ok;
+}
+
+# ---------------------------------------------------------------------------
+# FastCGI client (fastcgi_pass)
+# ---------------------------------------------------------------------------
+
+func Cannoli_Proxy_fcgi_record(int $type, str $content) str {
+    my int $n = core::byte_length($content);
+    my int $pad = (8 - ($n % 8)) % 8;
+    return Cannoli::FastCGI::make_header($type, 1, $n, $pad) . $content . ("\x00" x 0) . ::zeros($pad);
+}
+
+func Cannoli_Proxy_zeros(int $n) str {
+    my str $z = "";
+    my int $i = 0;
+    while ($i < $n) { $z = $z . core::byte(0); $i = $i + 1; }
+    return $z;
+}
+
+func Cannoli_Proxy_fcgi_len(int $n) str {
+    if ($n < 128) { return core::byte($n); }
+    return core::byte(128 + int($n / 16777216) % 128) . core::byte(int($n / 65536) % 256) . core::byte(int($n / 256) % 256) . core::byte($n % 256);
+}
+
+func Cannoli_Proxy_fcgi_pairs(scalar $params) str {
+    my str $out = "";
+    foreach my str $k (sort(keys(%{$params}))) {
+        my str $v = "" . $params->{$k};
+        $out = $out . ::fcgi_len(core::byte_length($k)) . ::fcgi_len(core::byte_length($v)) . $k . $v;
+    }
+    return $out;
+}
+
+func Cannoli_Proxy_fcgi_params(scalar $ctx, scalar $loc) scalar {
+    my scalar $req = $ctx->{"req"};
+    my hash %p = ();
+    my str $root = exists(%{$loc}, "root") ? Cannoli::Edge::expand($ctx, "" . $loc->{"root"}) : "";
+    my str $path = "" . $req->{"path"};
+    my str $script = $path;
+    if (substr($script, length($script) - 1, 1) eq "/") {
+        $script = $script . (exists(%{$loc}, "fastcgi_index") ? ("" . $loc->{"fastcgi_index"}) : "index.php");
+    }
+    my str $body = defined($req->{"body"}) ? ("" . $req->{"body"}) : "";
+    $p{"GATEWAY_INTERFACE"} = "CGI/1.1";
+    $p{"SERVER_SOFTWARE"} = "Cannoli/1.0";
+    $p{"QUERY_STRING"} = defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : "";
+    $p{"REQUEST_METHOD"} = "" . $req->{"method"};
+    $p{"CONTENT_TYPE"} = "" . ($req->{"content_type"} // "");
+    $p{"CONTENT_LENGTH"} = core::byte_length($body) > 0 ? ("" . core::byte_length($body)) : "";
+    $p{"SCRIPT_NAME"} = $script;
+    $p{"REQUEST_URI"} = Cannoli::Edge::var($ctx, "request_uri");
+    $p{"DOCUMENT_URI"} = $path;
+    $p{"DOCUMENT_ROOT"} = $root;
+    $p{"SERVER_PROTOCOL"} = "" . ($req->{"http_version"} // "HTTP/1.1");
+    $p{"REQUEST_SCHEME"} = "" . ($req->{"scheme"} // "http");
+    if (("" . ($req->{"scheme"} // "")) eq "https") { $p{"HTTPS"} = "on"; }
+    $p{"REMOTE_ADDR"} = "" . ($req->{"remote_addr"} // "");
+    $p{"REMOTE_PORT"} = "" . ($req->{"remote_port"} // "");
+    $p{"SERVER_NAME"} = Cannoli::Edge::var($ctx, "server_name");
+    $p{"SERVER_PORT"} = "" . ($req->{"server_port"} // "");
+    $p{"REDIRECT_STATUS"} = "200";
+    if (length($root) > 0) { $p{"SCRIPT_FILENAME"} = $root . $script; }
+    if (exists(%{$req}, "remote_user")) { $p{"REMOTE_USER"} = "" . $req->{"remote_user"}; }
+    my scalar $hdrs = $req->{"headers"};
+    foreach my str $hn (keys(%{$hdrs})) {
+        my str $u = uc($hn);
+        $u =~ s/-/_/g;
+        if ($u eq "CONTENT_TYPE" || $u eq "CONTENT_LENGTH" || $u eq "PROXY") { next; }   # httpoxy
+        $p{"HTTP_" . $u} = "" . $hdrs->{$hn};
+    }
+    foreach my scalar $fp (@{$loc->{"fastcgi_params"}}) {
+        $p{$fp->[0]} = Cannoli::Edge::expand($ctx, $fp->[1]);
+    }
+    return \%p;
+}
+
+# location handler: fastcgi_pass (PHP-FPM and the like)
+func Cannoli_Proxy_fastcgi(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
+    my scalar $req = $ctx->{"req"};
+    my str $t = Cannoli::Edge::expand($ctx, "" . $loc->{"fastcgi_pass"});
+    my scalar $addr = undef;
+    my scalar $edge = $ctx->{"edge"};
+    if (exists(%{$edge->{"upstreams"}}, $t)) {
+        my array @order = ::peer_order($edge->{"upstreams"}->{$t}, "" . ($req->{"remote_addr"} // ""));
+        if (scalar(@order) > 0) { $addr = $order[0]; }
+    } else {
+        $addr = ::parse_addr($t, 9000);
+    }
+    if (!defined($addr)) { return ::bad_gateway(502, {"upstream_addr" => $t}); }
+    my int $rt = exists(%{$loc}, "fastcgi_read_timeout") ? $loc->{"fastcgi_read_timeout"} : 60000;
+    my scalar $c = ::connect($addr, 0, 10000);
+    if (!defined($c)) {
+        Cannoli::Log::warn("fastcgi_pass " . $t . ": cannot connect");
+        if (exists(%{$addr}, "key")) { Cannoli::Server::sb_peer_fail("" . $addr->{"key"}, $addr->{"max_fails"}, $addr->{"fail_timeout_ms"}); }
+        return ::bad_gateway(502, {"upstream_addr" => ::addr_text($addr)});
+    }
+    my str $out = ::fcgi_record(1, core::byte(0) . core::byte(1) . core::byte(0) . ::zeros(5));   # BEGIN_REQUEST, responder
+    my str $pairs = ::fcgi_pairs(::fcgi_params($ctx, $loc));
+    my int $pos = 0;
+    while ($pos < core::byte_length($pairs)) {
+        my int $n = core::byte_length($pairs) - $pos;
+        if ($n > 65535) { $n = 65535; }
+        $out = $out . ::fcgi_record(4, core::byte_substr($pairs, $pos, $n));
+        $pos = $pos + $n;
+    }
+    $out = $out . ::fcgi_record(4, "");
+    my str $body = defined($req->{"body"}) ? ("" . $req->{"body"}) : "";
+    $pos = 0;
+    while ($pos < core::byte_length($body)) {
+        my int $n = core::byte_length($body) - $pos;
+        if ($n > 65535) { $n = 65535; }
+        $out = $out . ::fcgi_record(5, core::byte_substr($body, $pos, $n));
+        $pos = $pos + $n;
+    }
+    $out = $out . ::fcgi_record(5, "");
+    if (Cannoli::Server::conn_send($server_ref, $c, $out) == 0) { ::close($c); return ::bad_gateway(502, {"upstream_addr" => ::addr_text($addr)}); }
+
+    my str $buf = "";
+    my str $stdout = "";     # until the header block is complete
+    my str $rbody = "";
+    my int $ended = 0;
+    my scalar $head_res = undef;
+    my int $streaming = 0;
+    my int $sent = 0;
+    my int $can_stream = exists(%{$req}, "_conn") ? 1 : 0;
+    my int $no_body = $req->{"method"} eq "HEAD" ? 1 : 0;
+    my hash %info = ("upstream_addr" => ::addr_text($addr));
+    while ($ended == 0) {
+        while (core::byte_length($buf) >= 8) {
+            my int $type = core::get_byte($buf, 1) % 256;
+            my int $clen = (core::get_byte($buf, 4) % 256) * 256 + (core::get_byte($buf, 5) % 256);
+            my int $plen = core::get_byte($buf, 6) % 256;
+            if (core::byte_length($buf) < 8 + $clen + $plen) { last; }
+            my str $content = core::byte_substr($buf, 8, $clen);
+            $buf = core::byte_substr($buf, 8 + $clen + $plen, core::byte_length($buf) - 8 - $clen - $plen);
+            if ($type == 6 && $clen > 0) {
+                if (!defined($head_res)) {
+                    $stdout = $stdout . $content;
+                    my scalar $hp = ::cgi_head($stdout);
+                    if (defined($hp)) {
+                        if (exists(%{$hp}, "bad")) { ::close($c); return ::bad_gateway(502, \%info); }
+                        $head_res = $hp->{"res"};
+                        $content = $hp->{"rest"};
+                        $stdout = "";
+                    } else {
+                        if (core::byte_length($stdout) > 65536) { ::close($c); return ::bad_gateway(502, \%info); }
+                        $content = "";
+                    }
+                }
+                if (defined($head_res) && core::byte_length($content) > 0 && $no_body == 0) {
+                    if ($streaming == 1) {
+                        if (Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, Cannoli::Response::to_hex(core::byte_length($content)) . "\r\n" . $content . "\r\n") == 0) {
+                            ::close($c);
+                            return {"res" => ::streamed(%{$head_res}, $sent, \%info)};
+                        }
+                        $sent = $sent + core::byte_length($content);
+                        Cannoli::Server::touch();
+                    } else {
+                        $rbody = $rbody . $content;
+                        if ($can_stream == 1 && core::byte_length($rbody) > 1048576) {
+                            # too big to hold: headers now, the body as it comes
+                            $streaming = 1;
+                            my hash %hres = %{$head_res};
+                            Cannoli::Response::header(%hres, "Transfer-Encoding", "chunked");
+                            %hres = Cannoli::Edge::finish($ctx, %hres);
+                            Cannoli::Server::stream_headers($server_ref, %hres, "" . ($req->{"request_id"} // ""));
+                            if (Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, Cannoli::Response::build_headers(%hres)
+                                    . Cannoli::Response::to_hex(core::byte_length($rbody)) . "\r\n" . $rbody . "\r\n") == 0) {
+                                ::close($c);
+                                return {"res" => ::streamed(%{$head_res}, 0, \%info)};
+                            }
+                            $sent = core::byte_length($rbody);
+                            $rbody = "";
+                        }
+                    }
+                }
+            }
+            elsif ($type == 7) { if ($clen > 0) { Cannoli::Log::warn("fastcgi " . $t . ": " . trim($content)); } }
+            elsif ($type == 3) { $ended = 1; last; }
+        }
+        if ($ended == 1) { last; }
+        my str $d = ::recv($server_ref, $c, $rt);
+        if (core::byte_length($d) == 0) { last; }
+        $buf = $buf . $d;
+    }
+    ::close($c);
+    if (!defined($head_res)) {
+        if (core::byte_length($stdout) > 0) {
+            # headers without a blank line after them, at the very end
+            my scalar $hp2 = ::cgi_head($stdout . "\r\n\r\n");
+            if (defined($hp2) && !exists(%{$hp2}, "bad")) { $head_res = $hp2->{"res"}; }
+        }
+        if (!defined($head_res)) { return ::bad_gateway($c->{"timed_out"} == 1 ? 504 : 502, \%info); }
+    }
+    $info{"upstream_status"} = "" . $head_res->{"status"};
+    if ($streaming == 1) {
+        Cannoli::Server::conn_send($server_ref, $req->{"_conn"}, "0\r\n\r\n");
+        return {"res" => ::streamed(%{$head_res}, $sent, \%info)};
+    }
+    my hash %res = %{$head_res};
+    Cannoli::Response::body(%res, $rbody);
+    $res{"_upstream"} = \%info;
+    return {"res" => \%res};
+}
+
+# A CGI response's header block, once it is complete in $data:
+# {"res" => response hash (status, headers), "rest" => body bytes after it},
+# {"bad" => 1}, or undef (need more).
+func Cannoli_Proxy_cgi_head(str $data) scalar {
+    my int $split = index($data, "\r\n\r\n");
+    my int $skip = 4;
+    my int $lf = index($data, "\n\n");
+    if ($split < 0 || ($lf >= 0 && $lf < $split)) { $split = $lf; $skip = 2; }
+    if ($split < 0) { return undef; }
+    my str $head = core::byte_substr($data, 0, $split);
+    my hash %res = Cannoli::Response::new();
+    my int $status = 200;
+    my int $has_location = 0;
+    my int $has_status = 0;
+    my hash %seen = ();
+    foreach my str $line (split("\n", $head)) {
+        my str $l = $line;
+        $l =~ s/\r$//;
+        my int $colon = index($l, ":");
+        if ($colon <= 0) { next; }
+        my str $n = trim(substr($l, 0, $colon));
+        my str $v = trim(substr($l, $colon + 1, length($l) - $colon - 1));
+        my str $ln = lc($n);
+        if ($ln eq "status") { $status = int(substr($v, 0, 3)); $has_status = 1; next; }
+        if ($ln eq "location") { $has_location = 1; }
+        if (::in_list($ln, \@g_hop_res) == 1) { next; }
+        if (exists(%seen, $ln)) { Cannoli::Response::add_header(%res, $n, $v); } else { Cannoli::Response::header(%res, $n, $v); $seen{$ln} = 1; }
+    }
+    if ($has_location == 1 && $has_status == 0) { $status = 302; }
+    if ($status < 100 || $status > 599) { return {"bad" => 1}; }
+    Cannoli::Response::status(%res, $status);
+    return {"res" => \%res, "rest" => core::byte_substr($data, $split + $skip, core::byte_length($data) - $split - $skip)};
+}
+
+# ---------------------------------------------------------------------------
+# Response cache (proxy_cache)
+# ---------------------------------------------------------------------------
+
+func Cannoli_Proxy_cache_item_max() int {
+    return 8388608;   # responses larger than 8 MB are not cached
+}
+
+# Cache files: <path>/<aa>/<sha256 of the key>.<variant>, where the
+# variant is a short hash of Accept-Encoding (responses differ by it), so
+# a purge of a key can remove every variant.
+func Cannoli_Proxy_cache_base(scalar $cache, str $key) str {
+    my str $h = Cannoli::Server::hex_digest($key);
+    return $cache->{"path"} . "/" . substr($h, 0, 2) . "/" . $h;
+}
+
+func Cannoli_Proxy_cache_path(scalar $cache, str $key, str $variant = "") str {
+    return ::cache_base($cache, $key) . "." . substr(Cannoli::Server::hex_digest($variant), 0, 8);
+}
+
+# Read a cache file: {"res" => response hash, "expires" => epoch} or undef.
+func Cannoli_Proxy_cache_read(str $file, str $key, str $method) scalar {
+    if (!core::is_file($file)) { return undef; }
+    my str $data = slurp($file);
+    my int $nl = index($data, "\n");
+    if ($nl < 0) { return undef; }
+    my array @meta = split(" ", core::byte_substr($data, 0, $nl));
+    # "CANNOLI-CACHE 1 <expires> <status> <key length>"
+    if (scalar(@meta) < 5 || $meta[0] ne "CANNOLI-CACHE") { return undef; }
+    my int $kl = int($meta[4]);
+    my int $p = $nl + 1;
+    if (core::byte_substr($data, $p, $kl) ne $key) { return undef; }   # hash collision
+    $p = $p + $kl + 1;
+    my int $hend = index(core::byte_substr($data, $p, core::byte_length($data) - $p), "\r\n\r\n");
+    if ($hend < 0) { return undef; }
+    my str $head = core::byte_substr($data, $p, $hend);
+    my str $body = core::byte_substr($data, $p + $hend + 4, core::byte_length($data) - $p - $hend - 4);
+    my hash %res = Cannoli::Response::new();
+    Cannoli::Response::status(%res, int($meta[3]));
+    my hash %seen = ();
+    foreach my str $line (split("\r\n", $head)) {
+        my int $colon = index($line, ":");
+        if ($colon <= 0) { next; }
+        my str $n = substr($line, 0, $colon);
+        my str $v = trim(substr($line, $colon + 1, length($line) - $colon - 1));
+        if (exists(%seen, lc($n))) { Cannoli::Response::add_header(%res, $n, $v); } else { Cannoli::Response::header(%res, $n, $v); $seen{lc($n)} = 1; }
+    }
+    if ($method eq "HEAD") {
+        Cannoli::Response::header(%res, "Content-Length", "" . core::byte_length($body));
+        $body = "";
+    }
+    Cannoli::Response::body(%res, $body);
+    return {"res" => \%res, "expires" => int($meta[2])};
+}
+
+# A cached response for this request, or undef. Sets $ctx->{"cache_key"}
+# when the response may be stored, and $ctx->{"stale"} to an expired copy
+# (for proxy_cache_use_stale).
+func Cannoli_Proxy_cache_lookup(scalar $ctx, scalar $loc, scalar $cache) scalar {
+    my scalar $req = $ctx->{"req"};
+    $ctx->{"cache_key"} = undef;
+    $ctx->{"stale"} = undef;
+    my str $m = "" . $req->{"method"};
+    if ($m ne "GET" && $m ne "HEAD") { $ctx->{"upstream_cache_status"} = "BYPASS"; return undef; }
+    if (length(Cannoli::Request::get_header(%{$req}, "Authorization")) > 0
+        || length(Cannoli::Request::get_header(%{$req}, "Range")) > 0
+        || length(Cannoli::Request::get_header(%{$req}, "If-None-Match")) > 0
+        || length(Cannoli::Request::get_header(%{$req}, "If-Modified-Since")) > 0) {
+        $ctx->{"upstream_cache_status"} = "BYPASS";
+        return undef;
+    }
+    my str $key = ::cache_key($ctx, $loc);
+    my str $variant = Cannoli::Request::get_header(%{$req}, "Accept-Encoding");
+    $ctx->{"cache_key"} = $key;
+    $ctx->{"cache_file"} = ::cache_path($cache, $key, $variant);
+    my scalar $e = ::cache_read($ctx->{"cache_file"}, $key, $m);
+    if (!defined($e)) { $ctx->{"upstream_cache_status"} = "MISS"; return undef; }
+    if ($e->{"expires"} < core::time()) {
+        $ctx->{"upstream_cache_status"} = "EXPIRED";
+        $ctx->{"stale"} = $e->{"res"};
+        return undef;
+    }
+    $ctx->{"upstream_cache_status"} = "HIT";
+    core::utime($ctx->{"cache_file"}, core::time(), core::file_mtime($ctx->{"cache_file"}));
+    my scalar $res = $e->{"res"};
+    $res->{"_upstream"} = {"upstream_cache_status" => "HIT", "upstream_addr" => "-"};
+    return {"res" => $res};
+}
+
+func Cannoli_Proxy_cache_key(scalar $ctx, scalar $loc) str {
+    my str $kt = exists(%{$loc}, "proxy_cache_key") ? ("" . $loc->{"proxy_cache_key"}) : "\$scheme\$host\$request_uri";
+    return Cannoli::Edge::expand($ctx, $kt);
+}
+
+# A stale copy as the answer (proxy_cache_use_stale), marked with $status.
+func Cannoli_Proxy_serve_stale(scalar $ctx, str $status) scalar {
+    my scalar $res = $ctx->{"stale"};
+    $ctx->{"upstream_cache_status"} = $status;
+    $res->{"_upstream"} = {"upstream_cache_status" => $status, "upstream_addr" => "-"};
+    return {"res" => $res};
+}
+
+# PURGE (proxy_cache_purge = on): remove every variant of this URL's entry.
+func Cannoli_Proxy_cache_purge(scalar $ctx, scalar $loc, scalar $cache) scalar {
+    my str $base = ::cache_base($cache, ::cache_key($ctx, $loc));
+    my str $dir = substr($base, 0, rindex($base, "/"));
+    my str $stem = substr($base, rindex($base, "/") + 1, length($base) - rindex($base, "/") - 1);
+    my int $n = 0;
+    if (core::is_dir($dir)) {
+        foreach my str $f (core::readdir($dir)) {
+            if (index($f, $stem . ".") == 0 && index($f, ".tmp.") < 0 && index($f, ".lock") < 0) {
+                if (core::unlink($dir . "/" . $f) == 0) { $n = $n + 1; }
+            }
+        }
+    }
+    my hash %r = Cannoli::Response::text($n > 0 ? 200 : 404, $n > 0 ? "purged " . $n . "\n" : "not cached\n");
+    return {"res" => \%r};
+}
+
+# Cache lock (proxy_cache_lock): 1 = this request fetches, 0 = another one
+# is fetching. A lock older than twice the timeout is abandoned and taken.
+func Cannoli_Proxy_cache_lock(str $file, int $timeout_ms) int {
+    my str $lock = $file . ".lock";
+    my str $dir = substr($file, 0, rindex($file, "/"));
+    my str $top = substr($dir, 0, rindex($dir, "/"));
+    if (!core::is_dir($top)) { core::mkdir($top, 448); }
+    if (!core::is_dir($dir)) { core::mkdir($dir, 448); }
+    my int $fd = Cannoli::Server::spool_open($lock);
+    if ($fd >= 0) { Cannoli::Server::spool_close($fd); return 1; }
+    if (core::time() - core::file_mtime($lock) > int($timeout_ms * 2 / 1000) + 1) {
+        core::unlink($lock);
+        $fd = Cannoli::Server::spool_open($lock);
+        if ($fd >= 0) { Cannoli::Server::spool_close($fd); return 1; }
+    }
+    return 0;
+}
+
+func Cannoli_Proxy_cache_unlock(str $file) void {
+    core::unlink($file . ".lock");
+}
+
+func Cannoli_Proxy_pause(scalar $server_ref, int $ms) void {
+    if (Cannoli::Server::in_loop_worker($server_ref) == 1) { Async::Task::sleep($ms); }
+    else { core::usleep($ms * 1000); }
+    Cannoli::Server::touch();
+}
+
+# How long a response may be kept (ms), from its Cache-Control / Expires,
+# else proxy_cache_valid; 0 = not at all.
+func Cannoli_Proxy_cache_ttl(scalar $loc, scalar $rh) int {
+    # only 200, and the codes proxy_cache_valid names (never 206 or 304)
+    my str $code = "" . $rh->{"status"};
+    my int $listed = 0;
+    my int $listed_ms = 0;
+    foreach my scalar $cv (@{$loc->{"cache_valid"}}) {
+        foreach my str $vc (@{$cv->{"codes"}}) { if ($vc eq $code || ($vc eq "any" && $code ne "206" && $code ne "304")) { if ($listed == 0) { $listed_ms = $cv->{"ms"}; } $listed = 1; } }
+    }
+    if ($code ne "200" && $listed == 0) { return 0; }
+    my str $cc = lc(::rh($rh, "cache-control"));
+    if (index($cc, "no-store") >= 0 || index($cc, "private") >= 0 || index($cc, "no-cache") >= 0) { return 0; }
+    if (length(::rh($rh, "set-cookie")) > 0) { return 0; }
+    my str $vary = lc(trim(::rh($rh, "vary")));
+    if (length($vary) > 0 && $vary ne "accept-encoding") { return 0; }
+    my scalar $caps = re::capture($cc, "s-maxage=([0-9]+)");
+    if (scalar(@{$caps}) > 1) { return int($caps->[1]) * 1000; }
+    $caps = re::capture($cc, "max-age=([0-9]+)");
+    if (scalar(@{$caps}) > 1) { return int($caps->[1]) * 1000; }
+    return $listed == 1 ? $listed_ms : 0;
+}
+
+func Cannoli_Proxy_cache_store(scalar $ctx, scalar $loc, scalar $cache, scalar $res, scalar $rh) void {
+    my str $key = defined($ctx->{"cache_key"}) ? ("" . $ctx->{"cache_key"}) : "";
+    if (length($key) == 0 || $ctx->{"req"}->{"method"} ne "GET") { return; }
+    my int $ttl = ::cache_ttl($loc, $rh);
+    if ($ttl <= 0) { return; }
+    my str $file = defined($ctx->{"cache_file"}) ? ("" . $ctx->{"cache_file"}) : ::cache_path($cache, $key, Cannoli::Request::get_header(%{$ctx->{"req"}}, "Accept-Encoding"));
+    my str $dir = substr($file, 0, rindex($file, "/"));
+    if (!core::is_dir($cache->{"path"})) { core::mkdir($cache->{"path"}, 448); }
+    if (!core::is_dir($dir)) { core::mkdir($dir, 448); }
+    my str $head = "";
+    foreach my scalar $h (@{$rh->{"headers"}}) {
+        my str $l = lc($h->[0]);
+        if (::in_list($l, \@g_hop_res) == 1 || ::in_list($l, $loc->{"proxy_hide"}) == 1) { next; }
+        $head = $head . $h->[0] . ": " . $h->[1] . "\r\n";
+    }
+    my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
+    my str $data = "CANNOLI-CACHE 1 " . (core::time() + int($ttl / 1000)) . " " . $rh->{"status"} . " " . core::byte_length($key) . "\n"
+        . $key . "\n" . $head . "\r\n" . $body;
+    my str $tmp = $file . ".tmp." . core::getpid();
+    spew($tmp, $data);
+    if (core::is_file($tmp)) { core::chmod($tmp, 384); core::rename($tmp, $file); }
+}
+
+# Remove expired and inactive entries, then the oldest ones over max_size
+# (the master, every minute).
+func Cannoli_Proxy_cache_sweep(scalar $edge) void {
+    if (!defined($edge)) { return; }
+    foreach my str $name (keys(%{$edge->{"caches"}})) {
+        my scalar $c = $edge->{"caches"}->{$name};
+        if (!core::is_dir($c->{"path"})) { next; }
+        my int $now = core::time();
+        my array @files = ();
+        my int $total = 0;
+        foreach my str $sub (core::readdir($c->{"path"})) {
+            my str $d = $c->{"path"} . "/" . $sub;
+            if (!core::is_dir($d)) { next; }
+            foreach my str $f (core::readdir($d)) {
+                my str $p = $d . "/" . $f;
+                my hash %st = core::stat($p);
+                if (!exists(%st, "size")) { next; }
+                if (index($f, ".tmp.") > 0 || index($f, ".lock") > 0) { if ($now - $st{"mtime"} > 600) { core::unlink($p); } next; }
+                if ($now - $st{"atime"} > int($c->{"inactive_ms"} / 1000)) { core::unlink($p); next; }
+                push(@files, [$p, $st{"atime"}, $st{"size"}]);
+                $total = $total + $st{"size"};
+            }
+        }
+        if ($total <= $c->{"max_size"}) { next; }
+        my array @sorted = sort { $a->[1] <=> $b->[1] } @files;
+        foreach my scalar $e (@sorted) {
+            if ($total <= $c->{"max_size"}) { last; }
+            core::unlink($e->[0]);
+            $total = $total - $e->[2];
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# TCP stream proxying ([stream NAME]): a separate process, see Server
+# ---------------------------------------------------------------------------
+
+func Cannoli_Proxy_compile_stream(scalar $edge, scalar $b, scalar $errors, str $where) scalar {
+    my hash %s = ("name" => $b->{"arg"}, "listen" => "", "target" => "", "timeout_ms" => 600000, "connect_timeout_ms" => 10000,
+                  "where" => $where, "allow_rules" => [], "udp" => 0, "responses" => 0);
+    my int $timeout_set = 0;
+    foreach my scalar $e (@{$b->{"entries"}}) {
+        my str $k = $e->[0];
+        my str $v = "" . $e->[1];
+        if ($k eq "listen") {
+            # "host:port", "udp:host:port", or "host:port udp"
+            my array @lw = Cannoli::Edge::words($v);
+            $s{"listen"} = scalar(@lw) > 0 ? $lw[0] : "";
+            if (scalar(@lw) > 1 && $lw[1] eq "udp") { $s{"udp"} = 1; }
+            if (index($s{"listen"}, "udp:") == 0) { $s{"udp"} = 1; $s{"listen"} = substr($s{"listen"}, 4, length($s{"listen"}) - 4); }
+        }
+        elsif ($k eq "protocol") { if (lc($v) eq "udp") { $s{"udp"} = 1; } elsif (lc($v) ne "tcp") { push(@{$errors}, $where . ": protocol is tcp or udp"); } }
+        elsif ($k eq "proxy_pass") { $s{"target"} = $v; }
+        elsif ($k eq "proxy_timeout") { $s{"timeout_ms"} = Cannoli::Edge::duration_ms($v); $timeout_set = 1; }
+        elsif ($k eq "proxy_connect_timeout") { $s{"connect_timeout_ms"} = Cannoli::Edge::duration_ms($v); }
+        elsif ($k eq "proxy_responses") { $s{"responses"} = int($v); }
+        elsif ($k eq "allow" || $k eq "deny") { foreach my str $net (Cannoli::Edge::words($v)) { push(@{$s{"allow_rules"}}, [$k, $net]); } }
+        else { push(@{$errors}, $where . " line " . $e->[2] . ": unknown stream setting '" . $k . "'"); }
+    }
+    if ($s{"udp"} == 1 && $timeout_set == 0) { $s{"timeout_ms"} = 30000; }   # a UDP "session" is idle much sooner
+    my scalar $la = ::parse_addr($s{"listen"}, 0);
+    if (!defined($la) || exists(%{$la}, "unix")) { push(@{$errors}, $where . ": listen = host:port"); }
+    else { $s{"listen_addr"} = $la; }
+    if (length($s{"target"}) == 0) { push(@{$errors}, $where . ": proxy_pass = upstream or host:port"); }
+    return \%s;
+}
+
+# Stream target: an upstream's peers in order, or one address.
+func Cannoli_Proxy_stream_peers(scalar $edge, scalar $s, str $client) array {
+    if (exists(%{$edge->{"upstreams"}}, $s->{"target"})) {
+        return ::peer_order($edge->{"upstreams"}->{$s->{"target"}}, $client);
+    }
+    my scalar $a = ::parse_addr("" . $s->{"target"}, 0);
+    my array @one = ();
+    if (defined($a)) { push(@one, $a); }
+    return @one;
+}
+
+# One accepted TCP connection: connect upstream, relay both ways.
+func Cannoli_Proxy_stream_conn(scalar $edge, scalar $s, scalar $client) void {
+    my scalar $cc = Cannoli::Server::plain_conn($client);
+    core::socket_set_nonblocking($client, 1);
+    if (Cannoli::Edge::access_ok($s, "" . $cc->{"peer"}) == 0) { core::socket_close($client); return; }
+    my scalar $up = undef;
+    foreach my scalar $p (::stream_peers($edge, $s, "" . $cc->{"peer"})) {
+        $up = ::connect($p, 0, $s->{"connect_timeout_ms"});
+        if (defined($up)) { if (exists(%{$p}, "key")) { Cannoli::Server::sb_peer_ok("" . $p->{"key"}); } last; }
+        if (exists(%{$p}, "key")) { Cannoli::Server::sb_peer_fail("" . $p->{"key"}, $p->{"max_fails"}, $p->{"fail_timeout_ms"}); }
+    }
+    if (!defined($up)) {
+        Cannoli::Log::warn("stream " . $s->{"name"} . ": no upstream reachable for " . $cc->{"peer"});
+        core::socket_close($client);
+        return;
+    }
+    ::tunnel({"write_timeout" => 30, "loop_mode" => 1}, $cc, $up, "", "", $s->{"timeout_ms"});
+    ::close($up);
+    core::socket_close($client);
+}

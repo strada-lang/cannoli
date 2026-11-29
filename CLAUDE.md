@@ -278,6 +278,32 @@ progress for `server.handler_timeout`. `$c->long_running()` (called by
 Keep-alive: `server.keep_alive_requests` per connection, and a classic
 worker closes after the response while `others_waiting()`.
 
+**nginx-style pipeline** (`src/edge.strada`, `src/proxy.strada`,
+`src/http2.strada`). `Config::parse_file` keeps sections with an argument
+(`[location /x]`, `[upstream a]`, `[vhost h]`, ...) as ordered blocks in
+`$config{"_blocks"}` (repeated keys kept). `Edge::compile` turns them into
+`$server->{"edge"}` (also on SIGHUP; `Edge::check` runs from
+`Config::validate`). `Server::dispatch` calls `Edge::handle` after the
+admin endpoint: vhost + location selection, allow/deny, auth, limit_req,
+rewrite, then return / proxy_pass / fastcgi_pass / library / static, else
+the request goes on to the libraries and router; `Edge::finish` adds
+add_header / compress. Shared state in the scoreboard: `sb_leaky` (packed
+CAS), `sb_peer_*` (upstream failures, health, connections),
+`sb_counter`. The master runs health checks and the cache sweep
+(`housekeeping`); `[stream]` runs in a "cannoli [stream]" child. HTTP/2:
+nghttp2 (`CANNOLI_HAVE_NGHTTP2`), ALPN in `tls.strada`, h2c preface in
+`read_request`; streams become HTTP/1.1 request text for
+`Request::parse`. TLS: `TLS::tls_extras` (SNI contexts, OCSP from DER
+files); upstream TLS via `ssl::attach_fd` + `handshake_step` (non-blocking,
+`TLS::trust_file` for a CA file). Cache files are `<sha256(key)>.<variant>`
+(purge removes every variant), `.lock` files for `proxy_cache_lock`, an
+expired entry kept in `$ctx->{"stale"}` for `proxy_cache_use_stale`.
+UDP `[stream]`: `Proxy::udp_serve` (a session per client address). TCP
+tunnels half-close (`shutdown_write`). `server.aio`: `Server::aio_chunk`
+(pread on a detached pthread, the task parks on a pipe). Optional libs: `tools/have_lib.sh` / `have_header.sh` in the
+Makefile (crypt, brotlienc, nghttp2). Tests: `t/test_edge.sh`,
+`t/test_edge_tls.sh`, `t/test_http2.sh`.
+
 **CGI mode** (`src/cgi.strada`, `Cannoli::CGI`; `--cgi`, or automatic when
 `GATEWAY_INTERFACE=CGI/x`). One request per process: `capture_stdout()`
 moves the real stdout aside and points fd 1 at stderr before anything is

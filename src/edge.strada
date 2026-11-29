@@ -1,0 +1,1282 @@
+/*
+ This file is part of the Strada Language (https://github.com/mjflick/strada-lang).
+ Copyright (c) 2026 Michael J. Flickinger
+ 
+ This program is free software: you can redistribute it and/or modify  
+ it under the terms of the GNU General Public License as published by  
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but 
+ WITHOUT ANY WARRANTY; without even the implied warranty of 
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU 
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License 
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+package Cannoli::Edge;
+
+# cannoli/src/edge.strada - the configurable request pipeline
+#
+# What nginx does in its configuration file, Cannoli does here, in front of
+# the application: virtual hosts, locations, access rules, basic
+# authentication, request rate limits with bursts, rewrites and returns,
+# static roots with try_files, response headers, map/geo variables and the
+# access-log format. Proxying, FastCGI to other servers and caching build on
+# it (src/proxy.strada). Nothing here runs unless the configuration file
+# declares one of these sections:
+#
+#   [vhost example.com]          names, default, cert/key (SNI), and any
+#                                location directive (inherited by its
+#                                locations, or its catch-all)
+#   [location /prefix/]          also "= /exact", "^~ /prefix" (no regex
+#   [location ~ regex]           check after it), "~*" case-insensitive
+#   [upstream NAME]              server = host:port weight=2 max_fails=3 ...
+#   [limit_req_zone NAME]        key = $remote_addr ; rate = 10r/s
+#   [cache NAME]                 path = ..., max_size = 100M, inactive = 10m
+#   [map $source $name]          value = result ; default = ...
+#   [geo $name]                  10.0.0.0/8 = internal ; default = external
+#   [stream NAME]                TCP proxy (src/proxy.strada)
+#
+# Location matching follows nginx: an exact "= /x" match wins; otherwise the
+# longest prefix, unless it is marked "^~"; otherwise the first regex that
+# matches (in file order); otherwise that longest prefix. A request that no
+# location claims goes to the application as before.
+
+__C__ {
+#include <arpa/inet.h>
+#include <string.h>
+#include <openssl/evp.h>
+#ifndef __APPLE__
+#include <crypt.h>
+#endif
+
+/* addr in net (v4 or v6, "a.b.c.d/n", "x::y/n", or a single address) */
+static int edge_cidr_match(const char *addr, const char *net) {
+    unsigned char a[16], n[16];
+    char host[128];
+    int bits = -1, fa, fn;
+    const char *slash = strchr(net, '/');
+    size_t hl = slash ? (size_t)(slash - net) : strlen(net);
+    if (hl == 0 || hl >= sizeof(host)) return 0;
+    memcpy(host, net, hl); host[hl] = 0;
+    if (slash) { bits = atoi(slash + 1); if (bits < 0) return 0; }
+    /* an IPv4-mapped IPv6 client compares as IPv4 */
+    if (strncmp(addr, "::ffff:", 7) == 0 && strchr(addr + 7, '.')) addr += 7;
+    fa = inet_pton(AF_INET, addr, a) == 1 ? 4 : (inet_pton(AF_INET6, addr, a) == 1 ? 6 : 0);
+    fn = inet_pton(AF_INET, host, n) == 1 ? 4 : (inet_pton(AF_INET6, host, n) == 1 ? 6 : 0);
+    if (!fa || fa != fn) return 0;
+    int len = fa == 4 ? 4 : 16;
+    if (bits < 0 || bits > len * 8) bits = len * 8;
+    int full = bits / 8, rest = bits % 8;
+    if (memcmp(a, n, (size_t)full) != 0) return 0;
+    if (rest) {
+        unsigned char m = (unsigned char)(0xff << (8 - rest));
+        if ((a[full] & m) != (n[full] & m)) return 0;
+    }
+    return 1;
+}
+
+static int edge_regex_ok(const char *pat) {
+    StradaValue *rx = strada_regex_compile(pat, "");
+    int ok = rx && !STRADA_IS_TAGGED_INT(rx) && rx->type != STRADA_UNDEF;
+    if (rx) strada_decref(rx);
+    return ok;
+}
+
+static int edge_ct_eq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned char d = (unsigned char)(la != lb);
+    size_t n = la < lb ? la : lb;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static const char edge_itoa64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static void edge_to64(char *s, unsigned long v, int n) {
+    while (--n >= 0) { *s++ = edge_itoa64[v & 0x3f]; v >>= 6; }
+}
+
+static void edge_md5(const unsigned char *d, size_t n, unsigned char out[16]) {
+    unsigned int ol = 16;
+    EVP_Digest(d, n, out, &ol, EVP_md5(), NULL);
+}
+
+/* Apache's $apr1$ (MD5-crypt with the "$apr1$" magic) */
+static void edge_apr1(const char *pw, const char *salt_in, char *out, size_t outsz) {
+    const char *magic = "$apr1$";
+    const char *sp = salt_in;
+    if (strncmp(sp, magic, 6) == 0) sp += 6;
+    size_t sl = 0;
+    while (sp[sl] && sp[sl] != '$' && sl < 8) sl++;
+    size_t pl = strlen(pw);
+    unsigned char fin[16];
+    /* alternate sum */
+    {
+        size_t n = pl * 2 + sl;
+        unsigned char *b = malloc(n + 1);
+        memcpy(b, pw, pl); memcpy(b + pl, sp, sl); memcpy(b + pl + sl, pw, pl);
+        edge_md5(b, n, fin);
+        free(b);
+    }
+    size_t cap = pl + 6 + sl + pl + 64;
+    unsigned char *ctx = malloc(cap);
+    size_t cl = 0;
+    memcpy(ctx + cl, pw, pl); cl += pl;
+    memcpy(ctx + cl, magic, 6); cl += 6;
+    memcpy(ctx + cl, sp, sl); cl += sl;
+    for (long i = (long)pl; i > 0; i -= 16) { size_t k = i > 16 ? 16 : (size_t)i; memcpy(ctx + cl, fin, k); cl += k; }
+    memset(fin, 0, sizeof(fin));
+    for (size_t i = pl; i; i >>= 1) { ctx[cl++] = (i & 1) ? fin[0] : (unsigned char)pw[0]; }
+    edge_md5(ctx, cl, fin);
+    free(ctx);
+    unsigned char *buf = malloc(pl * 2 + sl + 32);
+    for (int i = 0; i < 1000; i++) {
+        size_t bl = 0;
+        if (i & 1) { memcpy(buf + bl, pw, pl); bl += pl; } else { memcpy(buf + bl, fin, 16); bl += 16; }
+        if (i % 3) { memcpy(buf + bl, sp, sl); bl += sl; }
+        if (i % 7) { memcpy(buf + bl, pw, pl); bl += pl; }
+        if (i & 1) { memcpy(buf + bl, fin, 16); bl += 16; } else { memcpy(buf + bl, pw, pl); bl += pl; }
+        edge_md5(buf, bl, fin);
+    }
+    free(buf);
+    char res[64], *p = res;
+    memcpy(p, magic, 6); p += 6;
+    memcpy(p, sp, sl); p += sl;
+    *p++ = '$';
+    edge_to64(p, ((unsigned long)fin[0] << 16) | ((unsigned long)fin[6] << 8) | fin[12], 4); p += 4;
+    edge_to64(p, ((unsigned long)fin[1] << 16) | ((unsigned long)fin[7] << 8) | fin[13], 4); p += 4;
+    edge_to64(p, ((unsigned long)fin[2] << 16) | ((unsigned long)fin[8] << 8) | fin[14], 4); p += 4;
+    edge_to64(p, ((unsigned long)fin[3] << 16) | ((unsigned long)fin[9] << 8) | fin[15], 4); p += 4;
+    edge_to64(p, ((unsigned long)fin[4] << 16) | ((unsigned long)fin[10] << 8) | fin[5], 4); p += 4;
+    edge_to64(p, fin[11], 2); p += 2;
+    *p = 0;
+    snprintf(out, outsz, "%s", res);
+}
+
+/* 1 if pw matches an htpasswd hash: $apr1$, {SHA}, or anything crypt(3)
+ * knows ($2y$/$2b$ bcrypt, $5$/$6$ SHA-crypt, $1$ MD5-crypt). */
+static int edge_htpasswd_check(const char *pw, const char *hash) {
+    if (strncmp(hash, "$apr1$", 6) == 0) {
+        char out[128];
+        edge_apr1(pw, hash, out, sizeof(out));
+        return edge_ct_eq(out, hash);
+    }
+    if (strncmp(hash, "{SHA}", 5) == 0) {
+        unsigned char md[20]; unsigned int ml = 20;
+        EVP_Digest(pw, strlen(pw), md, &ml, EVP_sha1(), NULL);
+        unsigned char b64[64];
+        EVP_EncodeBlock(b64, md, 20);
+        return edge_ct_eq((const char *)b64, hash + 5);
+    }
+    if (hash[0] == '$') {
+#ifdef __APPLE__
+        const char *r = crypt(pw, hash);
+#else
+        struct crypt_data cd;
+        memset(&cd, 0, sizeof(cd));
+        const char *r = crypt_r(pw, hash, &cd);
+#endif
+        return r && r[0] != '*' && edge_ct_eq(r, hash);
+    }
+    return 0;
+}
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+func Cannoli_Edge_cidr_match(str $addr, str $net) int {
+    my scalar $r = 0;
+    __C__ {
+        char *a = strada_to_str(addr);
+        char *n = strada_to_str(net);
+        r = strada_new_int(a && n ? edge_cidr_match(a, n) : 0);
+        free(a); free(n);
+    }
+    return $r;
+}
+
+func Cannoli_Edge_regex_ok(str $pattern) int {
+    my scalar $r = 0;
+    __C__ {
+        char *p = strada_to_str(pattern);
+        r = strada_new_int(p ? edge_regex_ok(p) : 0);
+        free(p);
+    }
+    return $r;
+}
+
+func Cannoli_Edge_password_ok(str $password, str $hash) int {
+    my scalar $r = 0;
+    __C__ {
+        char *p = strada_to_str(password);
+        char *h = strada_to_str(hash);
+        r = strada_new_int(p && h ? edge_htpasswd_check(p, h) : 0);
+        free(p); free(h);
+    }
+    return $r;
+}
+
+# "a b  c" -> ("a", "b", "c")
+func Cannoli_Edge_words(str $s) array {
+    my array @out = ();
+    foreach my str $w (split("[ \\t]+", trim($s))) {
+        if (length($w) > 0) { push(@out, $w); }
+    }
+    return @out;
+}
+
+# "10m" / "30s" / "2h" / "1d" / "500ms" -> milliseconds (plain number = seconds)
+func Cannoli_Edge_duration_ms(str $s) int {
+    my str $v = lc(trim($s));
+    if ($v =~ /^[0-9]+ms$/) { return int(substr($v, 0, length($v) - 2)); }
+    if ($v =~ /^[0-9]+$/) { return int($v) * 1000; }
+    if ($v =~ /^[0-9]+[smhd]$/) {
+        my int $n = int(substr($v, 0, length($v) - 1));
+        my str $u = substr($v, length($v) - 1, 1);
+        if ($u eq "s") { return $n * 1000; }
+        if ($u eq "m") { return $n * 60000; }
+        if ($u eq "h") { return $n * 3600000; }
+        return $n * 86400000;
+    }
+    return -1;
+}
+
+func Cannoli_Edge_size_bytes(str $s) int {
+    return Cannoli::Log::parse_size($s);
+}
+
+# ---------------------------------------------------------------------------
+# Compiling the configuration
+# ---------------------------------------------------------------------------
+
+my array @g_loc_keys = ("host", "allow", "deny", "auth_basic", "auth_basic_user_file", "limit_req", "limit_req_status",
+    "rewrite", "return", "root", "alias", "index", "try_files", "autoindex", "add_header", "library",
+    "proxy_pass", "proxy_set_header", "proxy_hide_header", "proxy_connect_timeout", "proxy_read_timeout",
+    "proxy_next_upstream_tries", "proxy_http_version", "proxy_websocket", "proxy_cache", "proxy_cache_valid",
+    "proxy_cache_key", "proxy_ssl_verify", "proxy_ssl_name", "proxy_ssl_trusted_certificate",
+    "proxy_cache_lock", "proxy_cache_lock_timeout", "proxy_cache_use_stale", "proxy_cache_purge", "fastcgi_pass", "fastcgi_param", "fastcgi_index", "fastcgi_read_timeout",
+    "expires", "client_max_body_size", "priority", "compress");
+my array @g_inherit = ("allow_rules", "auth_realm", "auth_file", "limits", "limit_status", "add_headers", "root", "index");
+
+func Cannoli_Edge_known_key(str $k) int {
+    foreach my str $x (@g_loc_keys) { if ($x eq $k) { return 1; } }
+    return 0;
+}
+
+func Cannoli_Edge_new_loc() scalar {
+    my hash %l = ();
+    $l{"allow_rules"} = [];
+    $l{"limits"} = [];
+    $l{"rewrites"} = [];
+    $l{"add_headers"} = [];
+    $l{"proxy_headers"} = [];
+    $l{"proxy_hide"} = [];
+    $l{"fastcgi_params"} = [];
+    $l{"cache_valid"} = [];
+    $l{"try_files"} = [];
+    $l{"set"} = {};
+    return \%l;
+}
+
+# Read the directives of a [location] or [vhost] block into $loc. Errors
+# go to @{$errors} as "file:line: message".
+func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, str $where) void {
+    foreach my scalar $e (@{$block->{"entries"}}) {
+        my str $k = $e->[0];
+        my str $v = "" . $e->[1];
+        my str $at = $where . ":" . $e->[2] . ": ";
+        if ($k eq "allow" || $k eq "deny") {
+            foreach my str $net (::words($v)) {
+                if ($net ne "all" && ::cidr_match(substr($net, 0, index($net . "/", "/")), $net) == 0) {
+                    push(@{$errors}, $at . $k . ": not an address or network: " . $net);
+                }
+                push(@{$loc->{"allow_rules"}}, [$k, $net]);
+            }
+        } elsif ($k eq "auth_basic") {
+            $loc->{"auth_realm"} = lc($v) eq "off" ? "" : $v;
+        } elsif ($k eq "auth_basic_user_file") {
+            if (!core::is_file($v)) { push(@{$errors}, $at . "auth_basic_user_file: cannot read " . $v); }
+            $loc->{"auth_file"} = $v;
+        } elsif ($k eq "limit_req") {
+            my hash %lim = ("zone" => "", "burst" => 0, "nodelay" => 0);
+            foreach my str $w (::words($v)) {
+                if (index($w, "zone=") == 0) { $lim{"zone"} = substr($w, 5, length($w) - 5); }
+                elsif (index($w, "burst=") == 0) { $lim{"burst"} = int(substr($w, 6, length($w) - 6)); }
+                elsif ($w eq "nodelay") { $lim{"nodelay"} = 1; }
+                else { push(@{$errors}, $at . "limit_req: unknown option " . $w); }
+            }
+            push(@{$loc->{"limits"}}, \%lim);
+        } elsif ($k eq "limit_req_status") {
+            $loc->{"limit_status"} = int($v);
+        } elsif ($k eq "rewrite") {
+            my array @w = ::words($v);
+            if (scalar(@w) < 2) { push(@{$errors}, $at . "rewrite needs a regex and a replacement"); next; }
+            my str $flag = scalar(@w) > 2 ? $w[2] : "";
+            if ($flag ne "" && $flag ne "last" && $flag ne "break" && $flag ne "redirect" && $flag ne "permanent") {
+                push(@{$errors}, $at . "rewrite: unknown flag " . $flag);
+            }
+            push(@{$loc->{"rewrites"}}, {"re" => $w[0], "to" => $w[1], "flag" => $flag});
+        } elsif ($k eq "return") {
+            my int $sp = index($v, " ");
+            my str $code = $sp > 0 ? substr($v, 0, $sp) : $v;
+            if ($code !~ /^[0-9]{3}$/) { push(@{$errors}, $at . "return: needs a status code"); next; }
+            $loc->{"return_code"} = int($code);
+            $loc->{"return_text"} = $sp > 0 ? trim(substr($v, $sp + 1, length($v) - $sp - 1)) : "";
+        } elsif ($k eq "try_files") {
+            my array @tfw = ::words($v);
+            $loc->{"try_files"} = \@tfw;
+        } elsif ($k eq "add_header") {
+            my int $sp = index($v, " ");
+            if ($sp <= 0) { push(@{$errors}, $at . "add_header needs a name and a value"); next; }
+            push(@{$loc->{"add_headers"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
+        } elsif ($k eq "proxy_set_header") {
+            my int $sp = index($v, " ");
+            if ($sp <= 0) { push(@{$errors}, $at . "proxy_set_header needs a name and a value"); next; }
+            push(@{$loc->{"proxy_headers"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
+        } elsif ($k eq "proxy_hide_header") {
+            push(@{$loc->{"proxy_hide"}}, lc($v));
+        } elsif ($k eq "fastcgi_param") {
+            my int $sp = index($v, " ");
+            if ($sp <= 0) { push(@{$errors}, $at . "fastcgi_param needs a name and a value"); next; }
+            push(@{$loc->{"fastcgi_params"}}, [substr($v, 0, $sp), trim(substr($v, $sp + 1, length($v) - $sp - 1))]);
+        } elsif ($k eq "proxy_cache_valid") {
+            my array @w = ::words($v);
+            my int $ms = ::duration_ms($w[scalar(@w) - 1]);
+            if ($ms < 0) { push(@{$errors}, $at . "proxy_cache_valid: bad time"); next; }
+            my array @codes = ();
+            my int $wi = 0;
+            while ($wi < scalar(@w) - 1) { push(@codes, $w[$wi]); $wi = $wi + 1; }
+            if (scalar(@codes) == 0) { @codes = ("200", "301", "302"); }
+            push(@{$loc->{"cache_valid"}}, {"codes" => \@codes, "ms" => $ms});
+        } elsif ($k eq "proxy_cache_use_stale") {
+            my hash %use = ();
+            foreach my str $w (::words($v)) {
+                if ($w ne "error" && $w ne "timeout" && $w ne "updating" && $w ne "off" && $w !~ /^http_[0-9]{3}$/) {
+                    push(@{$errors}, $at . "proxy_cache_use_stale: unknown condition " . $w);
+                }
+                $use{$w} = 1;
+            }
+            $loc->{"stale"} = \%use;
+        } elsif ($k eq "proxy_ssl_trusted_certificate") {
+            if (!core::is_file($v)) { push(@{$errors}, $at . "proxy_ssl_trusted_certificate: cannot read " . $v); }
+            $loc->{$k} = $v;
+        } elsif ($k eq "proxy_connect_timeout" || $k eq "proxy_read_timeout" || $k eq "fastcgi_read_timeout" || $k eq "expires" || $k eq "proxy_cache_lock_timeout") {
+            my int $ms = ::duration_ms($v);
+            if ($ms < 0) { push(@{$errors}, $at . $k . ": bad time " . $v); next; }
+            $loc->{$k} = $ms;
+        } elsif ($k eq "client_max_body_size") {
+            $loc->{$k} = ::size_bytes($v);
+        } elsif ($k eq "autoindex" || $k eq "proxy_websocket" || $k eq "compress" || $k eq "proxy_ssl_verify"
+                 || $k eq "proxy_cache_lock" || $k eq "proxy_cache_purge") {
+            $loc->{$k} = (lc($v) eq "on" || $v eq "1" || lc($v) eq "true" || lc($v) eq "yes") ? 1 : 0;
+        } elsif ($k eq "host") {
+            $loc->{"host"} = $v;
+        } elsif (::known_key($k) == 1) {
+            $loc->{$k} = $v;
+        } else {
+            push(@{$errors}, $at . "unknown directive '" . $k . "'");
+        }
+    }
+}
+
+# Check the pieces that refer to each other once everything is read.
+func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
+    my str $at = $loc->{"where"} . ": ";
+    foreach my scalar $lim (@{$loc->{"limits"}}) {
+        if (!exists(%{$edge->{"zones"}}, $lim->{"zone"})) {
+            push(@{$errors}, $at . "limit_req: no [limit_req_zone " . $lim->{"zone"} . "]");
+        }
+    }
+    foreach my scalar $rw (@{$loc->{"rewrites"}}) {
+        if (::regex_ok($rw->{"re"}) == 0) { push(@{$errors}, $at . "rewrite: bad regex " . $rw->{"re"}); }
+    }
+    if (exists(%{$loc}, "proxy_cache") && !exists(%{$edge->{"caches"}}, $loc->{"proxy_cache"})) {
+        push(@{$errors}, $at . "proxy_cache: no [cache " . $loc->{"proxy_cache"} . "]");
+    }
+    if (exists(%{$loc}, "proxy_pass")) {
+        my str $err = Cannoli::Proxy::check_target($edge, "" . $loc->{"proxy_pass"});
+        if (length($err) > 0) { push(@{$errors}, $at . $err); }
+    }
+    my int $handlers = 0;
+    foreach my str $hk ("proxy_pass", "fastcgi_pass", "library", "return_code") { if (exists(%{$loc}, $hk)) { $handlers = $handlers + 1; } }
+    if (exists(%{$loc}, "library") && Cannoli::VMApp::is_script("" . $loc->{"library"}) == 0) {
+        my str $lp = "" . $loc->{"library"};
+        my int $colon = index($lp, ":");
+        if ($colon > 0) { $lp = substr($lp, 0, $colon); }
+        if (!core::is_file($lp)) { push(@{$errors}, $at . "library: cannot read " . $lp); }
+    }
+    if ($handlers > 1) { push(@{$errors}, $at . "proxy_pass, fastcgi_pass, library and return exclude each other"); }
+    if (exists(%{$loc}, "auth_realm") && length("" . $loc->{"auth_realm"}) > 0 && !exists(%{$loc}, "auth_file")) {
+        push(@{$errors}, $at . "auth_basic needs auth_basic_user_file");
+    }
+    if (scalar(@{$loc->{"try_files"}}) > 0 && scalar(@{$loc->{"try_files"}}) < 2) {
+        push(@{$errors}, $at . "try_files needs at least two values (the last is the fallback)");
+    }
+    if (scalar(@{$loc->{"try_files"}}) > 0 && !exists(%{$loc}, "root") && !exists(%{$loc}, "alias")) {
+        push(@{$errors}, $at . "try_files needs root or alias");
+    }
+}
+
+# Turn the configuration's blocks into the structures the pipeline uses.
+# Returns {"edge" => ..., "errors" => [...]}. "edge" is undef when the
+# configuration declares none of these sections.
+func Cannoli_Edge_compile(hash %config) scalar {
+    my scalar $errors = [];
+    my scalar $blocks = exists(%config, "_blocks") ? $config{"_blocks"} : [];
+    my str $file = exists(%config, "_config_file") ? ("" . $config{"_config_file"}) : "config";
+    my hash %edge = ();
+    $edge{"vhosts"} = [];
+    $edge{"locations"} = [];
+    $edge{"upstreams"} = {};
+    $edge{"zones"} = {};
+    $edge{"caches"} = {};
+    $edge{"maps"} = {};
+    $edge{"streams"} = [];
+    my int $used = 0;
+    my int $order = 0;
+
+    # zones, caches, upstreams, maps first: locations refer to them
+    foreach my scalar $b (@{$blocks}) {
+        my str $kind = $b->{"kind"};
+        my str $arg = $b->{"arg"};
+        my str $where = $file . ":" . $b->{"line"};
+        if ($kind eq "limit_req_zone") {
+            $used = 1;
+            my hash %z = ("name" => $arg, "key" => "\$remote_addr", "per_ms_milli" => 0);
+            foreach my scalar $e (@{$b->{"entries"}}) {
+                if ($e->[0] eq "key") { $z{"key"} = "" . $e->[1]; }
+                elsif ($e->[0] eq "rate") {
+                    my str $r = lc("" . $e->[1]);
+                    if ($r =~ /^[0-9]+r\/s$/) { $z{"rate_per_min"} = int(substr($r, 0, index($r, "r"))) * 60; }
+                    elsif ($r =~ /^[0-9]+r\/m$/) { $z{"rate_per_min"} = int(substr($r, 0, index($r, "r"))); }
+                    else { push(@{$errors}, $where . ": rate must be like 10r/s or 60r/m"); }
+                } else { push(@{$errors}, $where . ":" . $e->[2] . ": unknown limit_req_zone setting '" . $e->[0] . "'"); }
+            }
+            if (!exists(%z, "rate_per_min") || $z{"rate_per_min"} <= 0) { push(@{$errors}, $where . ": [limit_req_zone " . $arg . "] needs rate = N r/s"); }
+            $edge{"zones"}->{$arg} = \%z;
+        } elsif ($kind eq "cache") {
+            $used = 1;
+            my hash %cz = ("name" => $arg, "path" => "", "max_size" => 104857600, "inactive_ms" => 600000);
+            foreach my scalar $e (@{$b->{"entries"}}) {
+                if ($e->[0] eq "path") { $cz{"path"} = "" . $e->[1]; }
+                elsif ($e->[0] eq "max_size") { $cz{"max_size"} = ::size_bytes("" . $e->[1]); }
+                elsif ($e->[0] eq "inactive") { $cz{"inactive_ms"} = ::duration_ms("" . $e->[1]); }
+                else { push(@{$errors}, $where . ":" . $e->[2] . ": unknown cache setting '" . $e->[0] . "'"); }
+            }
+            if (length($cz{"path"}) == 0) { push(@{$errors}, $where . ": [cache " . $arg . "] needs path ="); }
+            $edge{"caches"}->{$arg} = \%cz;
+        } elsif ($kind eq "upstream") {
+            $used = 1;
+            my scalar $up = Cannoli::Proxy::compile_upstream($arg, $b, $errors, $where);
+            $edge{"upstreams"}->{$arg} = $up;
+        } elsif ($kind eq "map" || $kind eq "geo") {
+            $used = 1;
+            my array @a = ::words($arg);
+            my hash %m = ("kind" => $kind, "entries" => [], "default" => "");
+            if ($kind eq "map") {
+                if (scalar(@a) != 2) { push(@{$errors}, $where . ": [map \$source \$name]"); next; }
+                $m{"source"} = $a[0];
+                $m{"name"} = $a[1];
+            } else {
+                $m{"source"} = scalar(@a) == 2 ? $a[0] : "\$remote_addr";
+                $m{"name"} = $a[scalar(@a) - 1];
+            }
+            if (substr($m{"name"}, 0, 1) ne "\$") { push(@{$errors}, $where . ": the variable must start with \$"); next; }
+            $m{"name"} = substr($m{"name"}, 1, length($m{"name"}) - 1);
+            foreach my scalar $e (@{$b->{"entries"}}) {
+                if ($e->[0] eq "default") { $m{"default"} = "" . $e->[1]; next; }
+                # the original spelling of the key (the parser lowercases them)
+                my str $orig = scalar(@{$e}) > 3 ? ("" . $e->[3]) : ("" . $e->[0]);
+                push(@{$m{"entries"}}, [$orig, "" . $e->[1]]);
+            }
+            $edge{"maps"}->{$m{"name"}} = \%m;
+        }
+    }
+
+    my hash %vhost_by_name = ();
+    foreach my scalar $b (@{$blocks}) {
+        my str $kind = $b->{"kind"};
+        my str $where = $file . ":" . $b->{"line"};
+        if ($kind eq "vhost") {
+            $used = 1;
+            my scalar $vl = ::new_loc();
+            my array @vnames = ::words($b->{"arg"});
+            my hash %v = ("names" => \@vnames, "default" => 0, "where" => $where);
+            my hash %own = ("entries" => []);
+            foreach my scalar $e (@{$b->{"entries"}}) {
+                my str $k = $e->[0];
+                if ($k eq "names" || $k eq "server_name") { foreach my str $nm (::words("" . $e->[1])) { push(@{$v{"names"}}, $nm); } }
+                elsif ($k eq "default") { $v{"default"} = ("" . $e->[1]) eq "1" || lc("" . $e->[1]) eq "yes" || lc("" . $e->[1]) eq "true" ? 1 : 0; }
+                elsif ($k eq "cert" || $k eq "key" || $k eq "chain" || $k eq "ocsp_response") { $v{$k} = "" . $e->[1]; }
+                else { push(@{$own{"entries"}}, $e); }
+            }
+            ::read_directives($vl, \%own, $errors, $file);
+            $vl->{"where"} = $where;
+            $v{"loc"} = $vl;
+            $v{"locations"} = [];
+            push(@{$edge{"vhosts"}}, \%v);
+            foreach my str $vn (@{$v{"names"}}) { $vhost_by_name{lc($vn)} = \%v; }
+        }
+    }
+
+    foreach my scalar $b (@{$blocks}) {
+        if ($b->{"kind"} ne "location") { next; }
+        $used = 1;
+        my str $where = $file . ":" . $b->{"line"};
+        my scalar $loc = ::new_loc();
+        $loc->{"where"} = $where;
+        $loc->{"order"} = $order;
+        $order = $order + 1;
+        my array @a = ::words($b->{"arg"});
+        if (scalar(@a) == 1) {
+            $loc->{"match"} = "prefix";
+            $loc->{"pattern"} = $a[0];
+        } elsif (scalar(@a) == 2 && ($a[0] eq "=" || $a[0] eq "^~" || $a[0] eq "~" || $a[0] eq "~*")) {
+            $loc->{"match"} = $a[0] eq "=" ? "exact" : ($a[0] eq "^~" ? "prefix_stop" : "regex");
+            $loc->{"pattern"} = $a[0] eq "~*" ? "(?i)" . $a[1] : $a[1];
+        } else {
+            push(@{$errors}, $where . ": [location PREFIX], [location = PATH], [location ^~ PREFIX] or [location ~ REGEX]");
+            next;
+        }
+        if ($loc->{"match"} eq "regex") {
+            if (::regex_ok($loc->{"pattern"}) == 0) { push(@{$errors}, $where . ": bad regex " . $loc->{"pattern"}); }
+        } elsif (substr($loc->{"pattern"}, 0, 1) ne "/") {
+            push(@{$errors}, $where . ": a location path must start with /");
+        }
+        ::read_directives($loc, $b, $errors, $file);
+        if (exists(%{$loc}, "host")) {
+            my array @hosts = ::words("" . $loc->{"host"});
+            foreach my str $hn (@hosts) {
+                if (!exists(%vhost_by_name, lc($hn))) { push(@{$errors}, $where . ": host " . $hn . " is not a [vhost]"); next; }
+                my scalar $vh = $vhost_by_name{lc($hn)};
+                my scalar $copy = $loc;
+                if (scalar(@hosts) > 1) { $copy = ::clone_loc($loc); }
+                ::inherit($copy, $vh->{"loc"});
+                push(@{$vh->{"locations"}}, $copy);
+            }
+        } else {
+            push(@{$edge{"locations"}}, $loc);
+        }
+    }
+
+    foreach my scalar $b (@{$blocks}) {
+        if ($b->{"kind"} eq "stream") {
+            $used = 1;
+            push(@{$edge{"streams"}}, Cannoli::Proxy::compile_stream(\%edge, $b, $errors, $file . ":" . $b->{"line"}));
+        } elsif ($b->{"kind"} ne "location" && $b->{"kind"} ne "vhost" && $b->{"kind"} ne "upstream" && $b->{"kind"} ne "limit_req_zone"
+                 && $b->{"kind"} ne "cache" && $b->{"kind"} ne "map" && $b->{"kind"} ne "geo" && $b->{"kind"} ne "library") {
+            push(@{$errors}, $file . ":" . $b->{"line"} . ": unknown section [" . $b->{"kind"} . " " . $b->{"arg"} . "]");
+        }
+    }
+
+    # a vhost's own handler directives make it a catch-all location for its host
+    foreach my scalar $vh (@{$edge{"vhosts"}}) {
+        my scalar $vl = $vh->{"loc"};
+        $vl->{"match"} = "prefix";
+        $vl->{"pattern"} = "";
+        $vl->{"order"} = $order;
+        $order = $order + 1;
+        push(@{$vh->{"locations"}}, $vl);
+        foreach my scalar $l (@{$vh->{"locations"}}) { ::check_loc(\%edge, $l, $errors); }
+    }
+    foreach my scalar $l (@{$edge{"locations"}}) { ::check_loc(\%edge, $l, $errors); }
+
+    my hash %result = ();
+    $result{"errors"} = $errors;
+    $result{"edge"} = $used == 1 ? \%edge : undef;
+    return \%result;
+}
+
+func Cannoli_Edge_clone_loc(scalar $loc) scalar {
+    my hash %c = %{$loc};
+    return \%c;
+}
+
+# A location inherits its vhost's access rules, auth, limits, headers,
+# root and index unless it sets its own.
+func Cannoli_Edge_inherit(scalar $loc, scalar $vloc) void {
+    foreach my str $k (@g_inherit) {
+        if (!exists(%{$vloc}, $k)) { next; }
+        my scalar $mine = exists(%{$loc}, $k) ? $loc->{$k} : undef;
+        my int $empty = !defined($mine) ? 1 : 0;
+        if (defined($mine) && ref($mine) eq "ARRAY" && scalar(@{$mine}) == 0) { $empty = 1; }
+        if ($empty == 1) { $loc->{$k} = $vloc->{$k}; }
+    }
+}
+
+# Validate the configuration's sections (cannoli -t, SIGHUP).
+func Cannoli_Edge_check(hash %config, scalar $errors) void {
+    my scalar $r = ::compile(%config);
+    foreach my str $e (@{$r->{"errors"}}) { push(@{$errors}, $e); }
+}
+
+# ---------------------------------------------------------------------------
+# Variables
+# ---------------------------------------------------------------------------
+
+# Context for one request: the request, the response once there is one,
+# the captures of the last regex, and resolved map/geo values.
+func Cannoli_Edge_ctx(scalar $edge, scalar $req) scalar {
+    my hash %ctx = ();
+    $ctx{"edge"} = $edge;
+    $ctx{"req"} = $req;
+    $ctx{"caps"} = [];
+    $ctx{"vars"} = {};
+    $ctx{"res"} = undef;
+    $ctx{"ms"} = 0;
+    return \%ctx;
+}
+
+func Cannoli_Edge_host(scalar $req) str {
+    my str $h = Cannoli::Request::get_header(%{$req}, "Host");
+    if (length($h) == 0) { return ""; }
+    if (substr($h, 0, 1) eq "[") {
+        my int $rb = index($h, "]");
+        return lc($rb > 0 ? substr($h, 1, $rb - 1) : $h);
+    }
+    my int $colon = index($h, ":");
+    if ($colon >= 0) { $h = substr($h, 0, $colon); }
+    return lc($h);
+}
+
+func Cannoli_Edge_var(scalar $ctx, str $name) str {
+    my scalar $req = $ctx->{"req"};
+    if ($name =~ /^[0-9]$/) {
+        my int $n = int($name);
+        my scalar $caps = $ctx->{"caps"};
+        return $n < scalar(@{$caps}) ? ("" . $caps->[$n]) : "";
+    }
+    if ($name eq "host") { my str $h = ::host($req); return length($h) > 0 ? $h : ("" . ($req->{"server_name"} // "")); }
+    if ($name eq "uri" || $name eq "document_uri") { return "" . $req->{"path"}; }
+    if ($name eq "request_uri") { return defined($req->{"uri"}) ? ("" . $req->{"uri"}) : ("" . $req->{"path"}); }
+    if ($name eq "args" || $name eq "query_string") { return defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : ""; }
+    if ($name eq "is_args") { return (defined($req->{"query_string"}) && length("" . $req->{"query_string"}) > 0) ? "?" : ""; }
+    if ($name eq "remote_addr" || $name eq "binary_remote_addr") { return "" . ($req->{"remote_addr"} // ""); }
+    if ($name eq "remote_port") { return "" . ($req->{"remote_port"} // ""); }
+    if ($name eq "scheme") { return "" . ($req->{"scheme"} // "http"); }
+    if ($name eq "https") { return ("" . ($req->{"scheme"} // "")) eq "https" ? "on" : ""; }
+    if ($name eq "request_method") { return "" . $req->{"method"}; }
+    if ($name eq "server_protocol") { return "" . ($req->{"http_version"} // "HTTP/1.1"); }
+    if ($name eq "request") {
+        my str $rq = $req->{"method"} . " " . ::var($ctx, "request_uri") . " " . ::var($ctx, "server_protocol");
+        return $ctx->{"escape"} == 1 ? Cannoli::Log::escape($rq) : $rq;
+    }
+    if ($ctx->{"escape"} == 1 && ($name eq "request_uri" || $name eq "uri" || $name eq "args" || $name eq "remote_user" || $name eq "host")) {
+        $ctx->{"escape"} = 0;
+        my str $ev = Cannoli::Log::escape(::var($ctx, $name));
+        $ctx->{"escape"} = 1;
+        return $ev;
+    }
+    if ($name eq "request_id") { return "" . ($req->{"request_id"} // ""); }
+    if ($name eq "server_name") { return "" . ($ctx->{"server_name"} // ::host($req)); }
+    if ($name eq "server_port") { return "" . ($req->{"server_port"} // ""); }
+    if ($name eq "content_type") { return "" . ($req->{"content_type"} // ""); }
+    if ($name eq "content_length") { return Cannoli::Request::get_header(%{$req}, "Content-Length"); }
+    if ($name eq "request_length") { return "" . core::byte_length("" . ($req->{"body"} // "")); }
+    if ($name eq "remote_user") { return "" . ($ctx->{"remote_user"} // ""); }
+    if ($name eq "time_local") { return core::strftime("%d/%b/%Y:%H:%M:%S %z", core::localtime(core::time())); }
+    if ($name eq "time_iso8601") { return core::strftime("%Y-%m-%dT%H:%M:%S%z", core::localtime(core::time())); }
+    if ($name eq "msec") { my hash %tv = core::gettimeofday(); return $tv{"sec"} . "." . sprintf("%03d", int($tv{"usec"} / 1000)); }
+    if ($name eq "request_time") { return sprintf("%.3f", $ctx->{"ms"} / 1000.0); }
+    if ($name eq "upstream_addr" || $name eq "upstream_status" || $name eq "upstream_response_time" || $name eq "upstream_cache_status") {
+        return "" . ($ctx->{$name} // "-");
+    }
+    my scalar $res = $ctx->{"res"};
+    if ($name eq "status") { return defined($res) ? ("" . $res->{"status"}) : ""; }
+    if ($name eq "body_bytes_sent" || $name eq "bytes_sent") {
+        if (!defined($res)) { return "0"; }
+        if (exists(%{$res}, "_file_length")) { return "" . $res->{"_file_length"}; }
+        if (exists(%{$res}, "_bytes")) { return "" . $res->{"_bytes"}; }
+        return "" . core::byte_length(defined($res->{"body"}) ? ("" . $res->{"body"}) : "");
+    }
+    if (length($name) > 5 && substr($name, 0, 5) eq "http_") {
+        if ($ctx->{"escape"} == 1) { my str $hn = substr($name, 5, length($name) - 5); $hn =~ s/_/-/g; return Cannoli::Log::escape(Cannoli::Request::get_header(%{$req}, $hn)); }
+        my str $h = substr($name, 5, length($name) - 5);
+        $h =~ s/_/-/g;
+        return Cannoli::Request::get_header(%{$req}, $h);
+    }
+    if (length($name) > 13 && substr($name, 0, 13) eq "sent_http_") {
+        return "";
+    }
+    if (length($name) > 4 && substr($name, 0, 4) eq "arg_") {
+        my scalar $p = $req->{"params"};
+        my str $an = substr($name, 4, length($name) - 4);
+        return (defined($p) && exists(%{$p}, $an)) ? ("" . $p->{$an}) : "";
+    }
+    if (length($name) > 7 && substr($name, 0, 7) eq "cookie_") {
+        return Cannoli::Request::get_cookie(%{$req}, substr($name, 7, length($name) - 7));
+    }
+    # map / geo
+    my scalar $vars = $ctx->{"vars"};
+    if (exists(%{$vars}, $name)) { return "" . $vars->{$name}; }
+    my scalar $maps = $ctx->{"edge"}->{"maps"};
+    if (exists(%{$maps}, $name)) {
+        my str $val = ::eval_map($ctx, $maps->{$name});
+        $vars->{$name} = $val;
+        return $val;
+    }
+    my scalar $set = $ctx->{"set"};
+    if (defined($set) && exists(%{$set}, $name)) { return "" . $set->{$name}; }
+    return "";
+}
+
+func Cannoli_Edge_eval_map(scalar $ctx, scalar $m) str {
+    my str $src = ::expand($ctx, $m->{"source"});
+    if ($m->{"kind"} eq "geo") {
+        my str $best = "";
+        my int $best_len = -1;
+        foreach my scalar $e (@{$m->{"entries"}}) {
+            my str $net = $e->[0];
+            if (::cidr_match($src, $net) == 1) {
+                my int $slash = index($net, "/");
+                my int $bits = $slash > 0 ? int(substr($net, $slash + 1, length($net) - $slash - 1)) : 128;
+                if ($bits > $best_len) { $best_len = $bits; $best = $e->[1]; }
+            }
+        }
+        return $best_len >= 0 ? $best : $m->{"default"};
+    }
+    foreach my scalar $e (@{$m->{"entries"}}) {
+        my str $k = $e->[0];
+        if (length($k) > 1 && substr($k, 0, 1) eq "~") {
+            my str $re = substr($k, 1, length($k) - 1);
+            if (substr($re, 0, 1) eq "*") { $re = "(?i)" . substr($re, 1, length($re) - 1); }
+            my scalar $caps = re::capture($src, $re);
+            if (scalar(@{$caps}) > 0) {
+                $ctx->{"caps"} = $caps;
+                return ::expand($ctx, $e->[1]);
+            }
+        } elsif (lc($k) eq lc($src)) {
+            return ::expand($ctx, $e->[1]);
+        }
+    }
+    return ::expand($ctx, $m->{"default"});
+}
+
+# "$host:$server_port${uri}x" with variables replaced
+func Cannoli_Edge_expand(scalar $ctx, str $t) str {
+    if (index($t, "\$") < 0) { return $t; }
+    my str $out = "";
+    my int $i = 0;
+    my int $n = length($t);
+    while ($i < $n) {
+        my str $ch = substr($t, $i, 1);
+        if ($ch ne "\$" || $i + 1 >= $n) { $out = $out . $ch; $i = $i + 1; next; }
+        my int $j = $i + 1;
+        my str $name = "";
+        if (substr($t, $j, 1) eq "{") {
+            my int $close = index($t, "}", $j);
+            if ($close < 0) { $out = $out . $ch; $i = $i + 1; next; }
+            $name = substr($t, $j + 1, $close - $j - 1);
+            $j = $close + 1;
+        } elsif (substr($t, $j, 1) =~ /^[0-9]$/) {
+            $name = substr($t, $j, 1);
+            $j = $j + 1;
+        } else {
+            while ($j < $n && substr($t, $j, 1) =~ /^[A-Za-z0-9_]$/) { $j = $j + 1; }
+            $name = substr($t, $i + 1, $j - $i - 1);
+        }
+        if (length($name) == 0) { $out = $out . $ch; $i = $i + 1; next; }
+        $out = $out . ::var($ctx, $name);
+        $i = $j;
+    }
+    return $out;
+}
+
+# ---------------------------------------------------------------------------
+# Location selection
+# ---------------------------------------------------------------------------
+
+func Cannoli_Edge_host_matches(str $host, str $name) int {
+    my str $n = lc($name);
+    if ($n eq $host) { return 1; }
+    if (length($n) > 1 && substr($n, 0, 1) eq "~") {
+        my scalar $caps = re::capture($host, substr($n, 1, length($n) - 1));
+        return scalar(@{$caps}) > 0 ? 1 : 0;
+    }
+    if (length($n) > 2 && substr($n, 0, 2) eq "*.") {
+        my str $suffix = substr($n, 1, length($n) - 1);
+        return (length($host) > length($suffix) && substr($host, length($host) - length($suffix), length($suffix)) eq $suffix) ? 1 : 0;
+    }
+    if (length($n) > 1 && substr($n, 0, 1) eq ".") {
+        my str $bare = substr($n, 1, length($n) - 1);
+        if ($host eq $bare) { return 1; }
+        return (length($host) > length($n) && substr($host, length($host) - length($n), length($n)) eq $n) ? 1 : 0;
+    }
+    return 0;
+}
+
+# The vhost for this Host header: an exact name, then wildcards and
+# regexes in file order, then the one marked "default = 1". A Host that no
+# vhost claims, when none is the default, gets no vhost: only the global
+# locations and the application (nginx would use the first server block;
+# say default = 1 for that).
+func Cannoli_Edge_pick_vhost(scalar $edge, str $host) scalar {
+    my scalar $vhs = $edge->{"vhosts"};
+    if (scalar(@{$vhs}) == 0) { return undef; }
+    foreach my scalar $v (@{$vhs}) {
+        foreach my str $n (@{$v->{"names"}}) { if (lc($n) eq $host) { return $v; } }
+    }
+    foreach my scalar $v (@{$vhs}) {
+        foreach my str $n (@{$v->{"names"}}) { if (::host_matches($host, $n) == 1) { return $v; } }
+    }
+    foreach my scalar $v (@{$vhs}) { if ($v->{"default"} == 1) { return $v; } }
+    return undef;
+}
+
+func Cannoli_Edge_find_location(scalar $ctx, scalar $locs, str $path) scalar {
+    my scalar $best = undef;
+    my int $best_len = -1;
+    foreach my scalar $l (@{$locs}) {
+        my str $m = $l->{"match"};
+        my str $p = $l->{"pattern"};
+        if ($m eq "exact") {
+            if ($path eq $p) { $ctx->{"caps"} = []; return $l; }
+        } elsif ($m eq "prefix" || $m eq "prefix_stop") {
+            my int $pl = length($p);
+            if ($pl <= length($path) && substr($path, 0, $pl) eq $p && $pl > $best_len) {
+                $best = $l;
+                $best_len = $pl;
+            }
+        }
+    }
+    if (defined($best) && $best->{"match"} eq "prefix_stop") { return $best; }
+    foreach my scalar $l (@{$locs}) {
+        if ($l->{"match"} ne "regex") { next; }
+        my scalar $caps = re::capture($path, $l->{"pattern"});
+        if (scalar(@{$caps}) > 0) {
+            $ctx->{"caps"} = $caps;
+            return $l;
+        }
+    }
+    return $best;
+}
+
+func Cannoli_Edge_select(scalar $ctx) scalar {
+    my scalar $edge = $ctx->{"edge"};
+    my scalar $req = $ctx->{"req"};
+    my str $path = "" . $req->{"path"};
+    my scalar $vh = ::pick_vhost($edge, ::host($req));
+    $ctx->{"vhost"} = $vh;
+    if (defined($vh)) {
+        $ctx->{"server_name"} = $vh->{"names"}->[0];
+        my scalar $l = ::find_location($ctx, $vh->{"locations"}, $path);
+        # a vhost's catch-all (prefix "") only if no global location is longer
+        if (defined($l) && length($l->{"pattern"}) > 0) { return $l; }
+        my scalar $g = ::find_location($ctx, $edge->{"locations"}, $path);
+        if (defined($g)) {
+            # global locations still get the vhost's access rules
+            if (defined($l)) { my scalar $copy = ::clone_loc($g); ::inherit($copy, $vh->{"loc"}); return $copy; }
+            return $g;
+        }
+        return $l;
+    }
+    return ::find_location($ctx, $edge->{"locations"}, $path);
+}
+
+# ---------------------------------------------------------------------------
+# The phases
+# ---------------------------------------------------------------------------
+
+func Cannoli_Edge_access_ok(scalar $loc, str $addr) int {
+    foreach my scalar $r (@{$loc->{"allow_rules"}}) {
+        my str $net = $r->[1];
+        if ($net eq "all" || ::cidr_match($addr, $net) == 1) {
+            return $r->[0] eq "allow" ? 1 : 0;
+        }
+    }
+    return 1;
+}
+
+my hash %g_htpasswd = ();
+my hash %g_htpasswd_stamp = ();
+
+func Cannoli_Edge_htpasswd(str $file) scalar {
+    my str $stamp = Cannoli::VMApp::stamp($file);
+    if (exists(%g_htpasswd, $file) && $g_htpasswd_stamp{$file} eq $stamp) { return $g_htpasswd{$file}; }
+    my hash %users = ();
+    if (core::is_file($file)) {
+        foreach my str $line (split("\n", slurp($file))) {
+            my str $t = trim($line);
+            if (length($t) == 0 || substr($t, 0, 1) eq "#") { next; }
+            my int $colon = index($t, ":");
+            if ($colon <= 0) { next; }
+            my str $hash = substr($t, $colon + 1, length($t) - $colon - 1);
+            my int $c2 = index($hash, ":");
+            if ($c2 >= 0) { $hash = substr($hash, 0, $c2); }
+            $users{substr($t, 0, $colon)} = $hash;
+        }
+    }
+    $g_htpasswd{$file} = \%users;
+    $g_htpasswd_stamp{$file} = $stamp;
+    return \%users;
+}
+
+# The authenticated user, or "" (and the response is a 401).
+func Cannoli_Edge_auth_user(scalar $loc, scalar $req) str {
+    my str $h = Cannoli::Request::get_header(%{$req}, "Authorization");
+    if (length($h) < 7 || lc(substr($h, 0, 6)) ne "basic ") { return ""; }
+    my str $dec = "";
+    try { $dec = Cannoli::base64_decode(trim(substr($h, 6, length($h) - 6))); } catch ($de) { return ""; }
+    my int $colon = index($dec, ":");
+    if ($colon <= 0) { return ""; }
+    my str $user = substr($dec, 0, $colon);
+    my str $pass = substr($dec, $colon + 1, length($dec) - $colon - 1);
+    my scalar $users = ::htpasswd("" . $loc->{"auth_file"});
+    if (!exists(%{$users}, $user)) {
+        ::password_ok($pass, "\$apr1\$timing\$");   # same work for unknown users
+        return "";
+    }
+    return ::password_ok($pass, "" . $users->{$user}) == 1 ? $user : "";
+}
+
+# Leaky bucket per zone and key (nginx's limit_req). 0 = pass, -1 =
+# reject, N > 0 = pass after N ms.
+func Cannoli_Edge_limit(scalar $ctx, scalar $lim) int {
+    my scalar $z = $ctx->{"edge"}->{"zones"}->{$lim->{"zone"}};
+    my str $key = "lr|" . $z->{"name"} . "|" . ::expand($ctx, $z->{"key"});
+    return Cannoli::Server::sb_leaky($key, $z->{"rate_per_min"}, $lim->{"burst"});
+}
+
+func Cannoli_Edge_status_page(int $code, str $text) hash {
+    my hash %res = ();
+    if ($code >= 300 && $code < 400) {
+        %res = Cannoli::Response::redirect(::safe_uri($text), 0);
+        Cannoli::Response::status(%res, $code);
+        return %res;
+    }
+    if (length($text) > 0) {
+        %res = Cannoli::Response::text($code, $text);
+        return %res;
+    }
+    %res = Cannoli::Response::error_page($code, Cannoli::Response::status_message($code));
+    return %res;
+}
+
+# A URI with spaces, CR, LF and other control bytes percent-encoded: what
+# a rewrite or try_files builds from variables ($arg_x is decoded) must not
+# be able to end the request line or add headers when it is sent on.
+func Cannoli_Edge_safe_uri(str $u) str {
+    if ($u !~ /[\x00-\x20\x7f]/) { return $u; }
+    my str $out = "";
+    my int $i = 0;
+    my int $n = core::byte_length($u);
+    while ($i < $n) {
+        my int $b = core::get_byte($u, $i) % 256;
+        if ($b <= 32 || $b == 127) { $out = $out . sprintf("%%%02X", $b); }
+        else { $out = $out . core::byte_substr($u, $i, 1); }
+        $i = $i + 1;
+    }
+    return $out;
+}
+
+# Apply a new URI (rewrite, try_files fallback): path, query, params.
+func Cannoli_Edge_set_uri(scalar $req, str $raw_uri) void {
+    my str $uri = ::safe_uri($raw_uri);
+    my int $q = index($uri, "?");
+    my str $path = $q >= 0 ? substr($uri, 0, $q) : $uri;
+    if ($q >= 0) {
+        my str $qs = substr($uri, $q + 1, length($uri) - $q - 1);
+        $req->{"query_string"} = $qs;
+        $req->{"params"} = Cannoli::Request::parse_query($qs);
+    }
+    $req->{"path"} = Cannoli::Request::normalize_path($path);
+    my str $qs2 = defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : "";
+    $req->{"uri"} = $req->{"path"} . (length($qs2) > 0 ? "?" . $qs2 : "");
+}
+
+# Run the rewrites. Returns "" (go on), "again" (search the locations
+# again), "break", or "redirect:CODE:URL".
+func Cannoli_Edge_rewrite(scalar $ctx, scalar $loc) str {
+    my scalar $req = $ctx->{"req"};
+    my int $changed = 0;
+    foreach my scalar $rw (@{$loc->{"rewrites"}}) {
+        my scalar $caps = re::capture("" . $req->{"path"}, $rw->{"re"});
+        if (scalar(@{$caps}) == 0) { next; }
+        $ctx->{"caps"} = $caps;
+        my str $to = $rw->{"to"};
+        my int $keep_args = 1;
+        if (length($to) > 0 && substr($to, length($to) - 1, 1) eq "?") { $keep_args = 0; $to = substr($to, 0, length($to) - 1); }
+        my str $new = ::expand($ctx, $to);
+        my str $flag = $rw->{"flag"};
+        my str $args = defined($req->{"query_string"}) ? ("" . $req->{"query_string"}) : "";
+        if (index($new, "http://") == 0 || index($new, "https://") == 0 || $flag eq "redirect" || $flag eq "permanent") {
+            if ($keep_args == 1 && length($args) > 0 && index($new, "?") < 0) { $new = $new . "?" . $args; }
+            return "redirect:" . ($flag eq "permanent" ? "301" : "302") . ":" . $new;
+        }
+        if ($keep_args == 1 && length($args) > 0) {
+            if (index($new, "?") >= 0) { $new = $new . "&" . $args; } else { $new = $new . "?" . $args; }
+        } elsif ($keep_args == 0 && index($new, "?") < 0) {
+            $req->{"query_string"} = "";
+            $req->{"params"} = {};
+        }
+        ::set_uri($req, $new);
+        $changed = 1;
+        if ($flag eq "last") { return "again"; }
+        if ($flag eq "break") { return "break"; }
+    }
+    return $changed == 1 ? "again" : "";
+}
+
+func Cannoli_Edge_static_srv(scalar $loc, str $root) scalar {
+    my str $key = "static:" . $root;
+    if (exists(%{$loc}, $key)) { return $loc->{$key}; }
+    my scalar $srv = Cannoli::Static::new();
+    $srv->{"document_root"} = $root;
+    if (exists(%{$loc}, "index")) { $srv->{"index_files"} = join(",", ::words("" . $loc->{"index"})); }
+    if (exists(%{$loc}, "autoindex") && $loc->{"autoindex"} == 1) { $srv->{"directory_listing"} = 1; }
+    if (exists(%{$loc}, "expires") && $loc->{"expires"} > 0) { $srv->{"cache_max_age"} = int($loc->{"expires"} / 1000); }
+    $loc->{$key} = $srv;
+    return $srv;
+}
+
+# The file (under root) that a try_files candidate names, or "".
+func Cannoli_Edge_try_candidate(str $root, str $cand) str {
+    my str $p = Cannoli::Request::normalize_path(length($cand) > 0 && substr($cand, 0, 1) eq "/" ? $cand : "/" . $cand);
+    if (substr($cand, length($cand) - 1, 1) eq "/") {
+        return core::is_dir($root . $p) ? $p : "";
+    }
+    return core::is_file($root . $p) ? $p : "";
+}
+
+# try_files for a location whose handler is not static: {} = go on (with
+# $uri set to the file found), {"res"} = answer, {"again"} = search again.
+func Cannoli_Edge_try_files_only(scalar $ctx, scalar $loc) scalar {
+    my scalar $req = $ctx->{"req"};
+    my str $root = ::expand($ctx, "" . (exists(%{$loc}, "alias") ? $loc->{"alias"} : $loc->{"root"}));
+    my scalar $tf = $loc->{"try_files"};
+    my int $n = scalar(@{$tf});
+    my int $i = 0;
+    while ($i < $n - 1) {
+        my str $f = ::try_candidate($root, ::expand($ctx, $tf->[$i]));
+        if (length($f) > 0) {
+            if ($f ne $req->{"path"}) { ::set_uri($req, $f); }
+            return {};
+        }
+        $i = $i + 1;
+    }
+    my str $last = ::expand($ctx, $tf->[$n - 1]);
+    if (substr($last, 0, 1) eq "=") {
+        my hash %r = ::status_page(int(substr($last, 1, length($last) - 1)), "");
+        return {"res" => \%r};
+    }
+    ::set_uri($req, $last);
+    return {"again" => 1};
+}
+
+# The handler phase for a location that serves files from root.
+func Cannoli_Edge_serve_static(scalar $ctx, scalar $loc) scalar {
+    my scalar $req = $ctx->{"req"};
+    my str $root = ::expand($ctx, "" . $loc->{"root"});
+    my str $path = "" . $req->{"path"};
+    if (exists(%{$loc}, "alias") && $loc->{"match"} ne "regex") {
+        # alias replaces the location's prefix
+        $root = ::expand($ctx, "" . $loc->{"alias"});
+        $path = "/" . substr($path, length($loc->{"pattern"}), length($path) - length($loc->{"pattern"}));
+        $path = Cannoli::Request::normalize_path($path);
+    }
+    my scalar $tf = $loc->{"try_files"};
+    my int $n = scalar(@{$tf});
+    if ($n > 0) {
+        my int $i = 0;
+        my str $found = "";
+        while ($i < $n - 1) {
+            my str $cand = ::expand($ctx, $tf->[$i]);
+            if (exists(%{$loc}, "alias") && $loc->{"match"} ne "regex" && index($cand, "" . $loc->{"pattern"}) == 0) {
+                # with alias, $uri still has the location's prefix
+                $cand = "/" . substr($cand, length($loc->{"pattern"}), length($cand) - length($loc->{"pattern"}));
+            }
+            my str $f = ::try_candidate($root, $cand);
+            if (length($f) > 0) { $found = $f; last; }
+            $i = $i + 1;
+        }
+        if (length($found) == 0) {
+            my str $last = ::expand($ctx, $tf->[$n - 1]);
+            if (substr($last, 0, 1) eq "=") {
+                my hash %r = ::status_page(int(substr($last, 1, length($last) - 1)), "");
+                return {"res" => \%r};
+            }
+            # the last one is a URI: search the locations again with it
+            ::set_uri($req, $last);
+            return {"again" => 1};
+        }
+        $path = $found;
+    }
+    my hash %res = Cannoli::Static::handle_request(::static_srv($loc, $root), "" . $req->{"method"}, $path, $req->{"headers"});
+    return {"res" => \%res};
+}
+
+# Load a location's library once (compiled .so, or .strada for the VM).
+func Cannoli_Edge_location_lib(scalar $loc) scalar {
+    if (exists(%{$loc}, "_lib")) { return $loc->{"_lib"}; }
+    my str $spec = "" . $loc->{"library"};
+    my str $path = $spec;
+    my str $cfg = "";
+    my int $colon = index($spec, ":");
+    if ($colon > 0) { $path = substr($spec, 0, $colon); $cfg = substr($spec, $colon + 1, length($spec) - $colon - 1); }
+    my scalar $fn = undef;
+    if (Cannoli::VMApp::is_script($path) == 1) {
+        $fn = Cannoli::VMApp::load($path, $cfg);
+    } else {
+        my scalar $lib = core::dl_open($path);
+        if (defined($lib)) {
+            my scalar $init = core::dl_sym($lib, "cannoli_init");
+            if (defined($init)) { core::dl_call_sv($init, [$cfg]); }
+            $fn = core::dl_sym($lib, "cannoli_dispatch");
+        }
+    }
+    $loc->{"_lib"} = $fn;
+    return $fn;
+}
+
+# Load every location library at startup (in the master, before fork).
+func Cannoli_Edge_preload(scalar $edge) int {
+    my int $failed = 0;
+    my array @all = @{$edge->{"locations"}};
+    foreach my scalar $vh (@{$edge->{"vhosts"}}) { foreach my scalar $l (@{$vh->{"locations"}}) { push(@all, $l); } }
+    foreach my scalar $l (@all) {
+        if (exists(%{$l}, "library")) {
+            if (!defined(::location_lib($l))) {
+                say("  Error: location " . $l->{"where"} . ": could not load " . $l->{"library"});
+                $failed = $failed + 1;
+            }
+        }
+    }
+    return $failed;
+}
+
+# Entry point from Cannoli::Server::dispatch. Returns undef when the
+# request goes on to the application (possibly rewritten), or a dispatch
+# result {"res" => ..., "c" => ..., "after" => ...}. $ctx keeps what the
+# response phase (add_header, logging) needs.
+func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $ctx) scalar {
+    my int $rounds = 0;
+    while (1) {
+        $rounds = $rounds + 1;
+        if ($rounds > 10) {
+            Cannoli::Log::error("rewrite or internal redirection cycle for " . $req->{"uri"});
+            my hash %e500 = Cannoli::Response::error_page(500, "Internal Server Error");
+            return {"res" => \%e500};
+        }
+        my scalar $loc = ::select($ctx);
+        $ctx->{"loc"} = $loc;
+        if (!defined($loc)) { return undef; }
+
+        if (::access_ok($loc, "" . ($req->{"remote_addr"} // "")) == 0) {
+            my hash %r403 = Cannoli::Response::error_page(403, "Forbidden");
+            return {"res" => \%r403};
+        }
+        if (exists(%{$loc}, "auth_realm") && length("" . $loc->{"auth_realm"}) > 0 && exists(%{$loc}, "auth_file")) {
+            my str $user = ::auth_user($loc, $req);
+            if (length($user) == 0) {
+                my hash %r401 = Cannoli::Response::error_page(401, "Unauthorized");
+                my str $realm = "" . $loc->{"auth_realm"};
+                $realm =~ s/"//g;
+                Cannoli::Response::header(%r401, "WWW-Authenticate", "Basic realm=\"" . $realm . "\", charset=\"UTF-8\"");
+                return {"res" => \%r401};
+            }
+            $ctx->{"remote_user"} = $user;
+            $req->{"remote_user"} = $user;
+        }
+        if (exists(%{$loc}, "client_max_body_size") && $loc->{"client_max_body_size"} > 0
+            && core::byte_length("" . ($req->{"body"} // "")) > $loc->{"client_max_body_size"}) {
+            my hash %r413 = Cannoli::Response::payload_too_large($loc->{"client_max_body_size"});
+            return {"res" => \%r413};
+        }
+        foreach my scalar $lim (@{$loc->{"limits"}}) {
+            my int $wait = ::limit($ctx, $lim);
+            if ($wait < 0) {
+                my int $code = exists(%{$loc}, "limit_status") ? $loc->{"limit_status"} : 503;
+                my hash %rl = Cannoli::Response::error_page($code, Cannoli::Response::status_message($code));
+                Cannoli::Server::sb_event("rate_limit");
+                return {"res" => \%rl};
+            }
+            if ($wait > 0 && $lim->{"nodelay"} == 0 && Cannoli::Server::in_loop_worker($server_ref) == 1) {
+                Async::Task::sleep($wait);   # a classic worker passes at once (nodelay)
+            }
+        }
+
+        my str $rw = ::rewrite($ctx, $loc);
+        if (index($rw, "redirect:") == 0) {
+            my int $c1 = index($rw, ":");
+            my int $c2 = index($rw, ":", $c1 + 1);
+            my hash %rr = ::status_page(int(substr($rw, $c1 + 1, $c2 - $c1 - 1)), substr($rw, $c2 + 1, length($rw) - $c2 - 1));
+            return {"res" => \%rr};
+        }
+        if ($rw eq "again") { next; }
+
+        if (exists(%{$loc}, "return_code")) {
+            my hash %rt = ::status_page($loc->{"return_code"}, ::expand($ctx, "" . $loc->{"return_text"}));
+            return {"res" => \%rt};
+        }
+        # try_files in front of a proxy or FastCGI handler: the file must
+        # exist (the usual guard: try_files = $uri =404), its name becomes $uri
+        if (scalar(@{$loc->{"try_files"}}) > 0 && (exists(%{$loc}, "proxy_pass") || exists(%{$loc}, "fastcgi_pass"))) {
+            my scalar $tr = ::try_files_only($ctx, $loc);
+            if (exists(%{$tr}, "again")) { next; }
+            if (exists(%{$tr}, "res")) { return $tr; }
+        }
+        if (exists(%{$loc}, "proxy_pass")) {
+            return Cannoli::Proxy::http($server_ref, $ctx, $loc);
+        }
+        if (exists(%{$loc}, "fastcgi_pass")) {
+            return Cannoli::Proxy::fastcgi($server_ref, $ctx, $loc);
+        }
+        if (exists(%{$loc}, "library")) {
+            my scalar $fn = ::location_lib($loc);
+            if (!defined($fn)) {
+                my hash %re = Cannoli::Response::error_page(500, "Internal Server Error");
+                return {"res" => \%re};
+            }
+            return Cannoli::Server::dispatch_library($server_ref, $req, $fn, length($loc->{"pattern"}) > 0 && $loc->{"match"} ne "regex" ? $loc->{"pattern"} : "");
+        }
+        if (exists(%{$loc}, "root") || exists(%{$loc}, "alias")) {
+            my scalar $sr = ::serve_static($ctx, $loc);
+            if (exists(%{$sr}, "again")) { next; }
+            return $sr;
+        }
+        return undef;   # access rules etc. passed: the application answers
+    }
+    return undef;
+}
+
+# Response phase: add_header (on every response, as nginx's "always").
+func Cannoli_Edge_finish(scalar $ctx, hash %res) hash {
+    if (!defined($ctx)) { return %res; }
+    my scalar $loc = $ctx->{"loc"};
+    if (!defined($loc)) { return %res; }
+    $ctx->{"res"} = \%res;
+    foreach my scalar $h (@{$loc->{"add_headers"}}) {
+        Cannoli::Response::add_header(%res, $h->[0], ::expand($ctx, $h->[1]));
+    }
+    # compress = on: brotli or gzip for text responses the client accepts
+    if (exists(%{$loc}, "compress") && $loc->{"compress"} == 1 && $res{"sent"} != 1 && !exists(%res, "_file")) {
+        Cannoli::Response::auto_compress(%res, Cannoli::Request::get_header(%{$ctx->{"req"}}, "Accept-Encoding"));
+    }
+    return %res;
+}
+
+# ---------------------------------------------------------------------------
+# Access log format ([log] format = '...')
+# ---------------------------------------------------------------------------
+
+func Cannoli_Edge_log_line(str $format, scalar $edge, hash %req, hash %res, int $ms, scalar $ctx) str {
+    my scalar $c = $ctx;
+    if (!defined($c)) { $c = ::ctx(defined($edge) ? $edge : {"maps" => {}}, \%req); }
+    $c->{"res"} = \%res;
+    $c->{"ms"} = $ms;
+    if (exists(%res, "_upstream")) {
+        my scalar $u = $res{"_upstream"};
+        foreach my str $k (keys(%{$u})) { $c->{$k} = $u->{$k}; }
+    }
+    # client-supplied values are escaped ('"', '\\', control bytes), so a
+    # request cannot end a quoted field early or forge a line
+    $c->{"escape"} = 1;
+    my str $line = ::expand($c, $format);
+    $c->{"escape"} = 0;
+    $line =~ s/[\x00-\x1f\x7f]/?/g;
+    return $line;
+}

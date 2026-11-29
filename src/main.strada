@@ -65,6 +65,7 @@ func Cannoli_Main_print_help() void {
     say("  --ssl-key FILE       SSL private key file");
     say("  --fastcgi            Run in FastCGI mode");
     say("  --cgi                Serve one request as a CGI program (also automatic under a web server)");
+    say("  --http2              Offer HTTP/2 on the TLS port (ALPN h2)");
     say("  --socket HOST:PORT   FastCGI listen address (default: 127.0.0.1:9000)");
     say("  --pid-file FILE      Write the master PID to FILE (removed on exit)");
     say("  --user USER          Run as USER after binding (when started as root)");
@@ -405,6 +406,8 @@ func Cannoli_Main_main(int $argc, array @argv) int {
             }
         } elsif ($arg eq "--cgi") {
             $config{"cgi.enabled"} = "1";
+        } elsif ($arg eq "--http2") {
+            $config{"server.http2"} = "1";
         } elsif ($arg eq "--fastcgi") {
             $config{"fastcgi.enabled"} = "1";
         } elsif ($arg eq "--socket") {
