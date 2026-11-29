@@ -477,13 +477,15 @@ up $TLSB_HTTP /health
 echo "cache"
 A=$(get $U/cached/count); B=$(get $U/cached/count)
 [ "$A" = "$B" ] && [ -n "$A" ] && pass "second request served from the cache ($A)" || fail "cache: '$A' then '$B'"
-C1=$(get $U/cached/nocache); C2=$(get $U/cached/nocache)
-[ "$C1" != "$C2" ] && pass "a response with Set-Cookie is not cached" || fail "set-cookie cached: $C1 / $C2"
+get $U/cached/nocache > /dev/null; get $U/cached/nocache > /dev/null; sleep 0.2
+[ "$(grep -c '"GET /cached/nocache HTTP/1.1" 200 .* cache=MISS$' "$S/access.log")" = 2 ] && pass "a response with Set-Cookie is not cached" || fail "set-cookie cached: $(grep nocache "$S/access.log" | tr '\n' '|')"
 get -u x:y "$U/cached/count?auth=1" > /dev/null; sleep 0.2
 grep -q '"GET /cached/count?auth=1 HTTP/1.1" 200 .* cache=BYPASS$' "$S/access.log" && pass "a request with Authorization bypasses the cache" || fail "auth not bypassed: $(grep 'auth=1' "$S/access.log" | tail -1)"
 [ -n "$(find "$S/cache" -type f 2>/dev/null | head -1)" ] && pass "cache entries are files under path" || fail "no cache files"
-T1=$(get $U/teacache/teapot); T2=$(get $U/teacache/teapot)
-[ "$T1" != "$T2" ] && pass "a non-200 response is not cached despite max-age" || fail "418 cached: $T1 / $T2"
+# (the backend has two workers with a counter each: compare cache status, not counts)
+get $U/teacache/teapot > /dev/null; get $U/teacache/teapot > /dev/null; sleep 0.2
+[ "$(grep -c '"GET /teacache/teapot HTTP/1.1" 418 .* cache=HIT$' "$S/access.log")" = 0 ] && [ "$(grep -c '"GET /teacache/teapot HTTP/1.1" 418 .* cache=MISS$' "$S/access.log")" = 2 ] \
+  && pass "a non-200 response is not cached despite max-age" || fail "418 cached: $(grep teapot "$S/access.log" | tr '\n' '|')"
 get -r 0-3 $U/cached/count > /dev/null
 P1=$(get $U/cached/count)
 [ "$(curl -s -m 5 -X PURGE -o /dev/null -w '%{http_code}' $U/cached/count)" = 200 ] && [ "$(get $U/cached/count)" != "$P1" ] && pass "PURGE removes the entry (next GET fetches again)" || fail "purge"
