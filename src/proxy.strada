@@ -256,6 +256,57 @@ func Cannoli_Proxy_udp_serve(scalar $loop, scalar $edge, scalar $s, int $lfd) vo
     }
 }
 
+# Every address a host name has (numeric strings, IPv4 and IPv6, in the
+# resolver's order). Used when the configuration is compiled, in the
+# master, so a request never waits on DNS for a configured name.
+func Cannoli_Proxy_resolve_all(str $host) array {
+    my array @out = ();
+    my scalar $joined = "";
+    __C__ {
+        char *h = strada_to_str(host);
+        struct addrinfo hints, *res = NULL, *ai;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_socktype = SOCK_STREAM;
+        char buf[4096]; size_t bl = 0;
+        buf[0] = 0;
+        if (h && getaddrinfo(h, NULL, &hints, &res) == 0) {
+            for (ai = res; ai; ai = ai->ai_next) {
+                char ip[INET6_ADDRSTRLEN] = "";
+                if (ai->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, sizeof(ip));
+                else if (ai->ai_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, ip, sizeof(ip));
+                else continue;
+                if (strstr(buf, ip) && (strlen(ip) > 0)) {
+                    /* skip duplicates (one per socket type) */
+                    char needle[INET6_ADDRSTRLEN + 2];
+                    snprintf(needle, sizeof(needle), "%s\n", ip);
+                    if (strstr(buf, needle)) continue;
+                }
+                int k = snprintf(buf + bl, sizeof(buf) - bl, "%s\n", ip);
+                if (k > 0 && (size_t)k < sizeof(buf) - bl) bl += (size_t)k;
+            }
+            freeaddrinfo(res);
+        }
+        free(h);
+        strada_decref(joined);
+        joined = strada_new_str(buf);
+    }
+    foreach my str $ip (split("\n", "" . $joined)) { if (length($ip) > 0) { push(@out, $ip); } }
+    return @out;
+}
+
+func Cannoli_Proxy_is_numeric_host(str $h) int {
+    if ($h =~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { return 1; }
+    if (index($h, ":") >= 0) { return 1; }
+    return 0;
+}
+
+# Resolve an address hash's host now (config time): adds "ips".
+func Cannoli_Proxy_resolve_addr(scalar $addr) void {
+    if (!defined($addr) || exists(%{$addr}, "unix") || ::is_numeric_host("" . $addr->{"host"}) == 1) { return; }
+    my array @ips = ::resolve_all("" . $addr->{"host"});
+    $addr->{"ips"} = \@ips;
+}
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -317,6 +368,7 @@ func Cannoli_Proxy_compile_upstream(str $name, scalar $b, scalar $errors, str $w
                 $wi = $wi + 1;
             }
             if ($p{"weight"} < 1) { $p{"weight"} = 1; }
+            ::resolve_addr(\%p);
             $p{"index"} = scalar(@{$up{"peers"}});
             $p{"key"} = "up|" . $name . "|" . $p{"index"};
             push(@{$up{"peers"}}, \%p);
@@ -383,6 +435,17 @@ func Cannoli_Proxy_parse_target(scalar $edge, str $t) scalar {
     if (index($hostpart, ".") < 0 && index($hostpart, ":") < 0 && lc($hostpart) ne "localhost") { return undef; }
     $tg{"addr"} = $addr;
     return \%tg;
+}
+
+# proxy_pass targets without variables are parsed (and their names
+# resolved) once per location; the ones with variables per request.
+func Cannoli_Proxy_location_target(scalar $edge, scalar $loc, str $target) scalar {
+    if (index("" . $loc->{"proxy_pass"}, "\$") >= 0) { return ::parse_target($edge, $target); }
+    if (exists(%{$loc}, "_target")) { return $loc->{"_target"}; }
+    my scalar $tg = ::parse_target($edge, $target);
+    if (defined($tg) && exists(%{$tg}, "addr")) { ::resolve_addr($tg->{"addr"}); }
+    $loc->{"_target"} = $tg;
+    return $tg;
 }
 
 func Cannoli_Proxy_check_target(scalar $edge, str $t) str {
@@ -461,7 +524,19 @@ func Cannoli_Proxy_connect(scalar $addr, int $tls, int $timeout_ms, scalar $tlso
         return Cannoli::Server::plain_conn($us);
     }
     my int $deadline = core::mono_ms() + $timeout_ms;
-    my scalar $sock = Async::Task::connect("" . $addr->{"host"}, $addr->{"port"}, $timeout_ms);
+    my scalar $sock = undef;
+    if (exists(%{$addr}, "ips") && scalar(@{$addr->{"ips"}}) > 0) {
+        # every address the name had at startup, in order ("localhost" is
+        # often ::1 first while the service listens on 127.0.0.1 only)
+        foreach my str $ip (@{$addr->{"ips"}}) {
+            my int $left = $deadline - core::mono_ms();
+            if ($left <= 0) { last; }
+            $sock = Async::Task::connect($ip, $addr->{"port"}, $left);
+            if (defined($sock)) { last; }
+        }
+    } else {
+        $sock = Async::Task::connect("" . $addr->{"host"}, $addr->{"port"}, $timeout_ms);
+    }
     if (!defined($sock)) { return undef; }
     core::socket_set_nonblocking($sock, 1);
     if ($tls == 0) { return Cannoli::Server::plain_conn($sock); }
@@ -926,7 +1001,7 @@ func Cannoli_Proxy_bad_gateway(int $code, scalar $info) scalar {
 func Cannoli_Proxy_http(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
     my scalar $edge = $ctx->{"edge"};
     my str $target = Cannoli::Edge::expand($ctx, "" . $loc->{"proxy_pass"});
-    my scalar $tg = ::parse_target($edge, $target);
+    my scalar $tg = ::location_target($edge, $loc, $target);
     if (!defined($tg)) {
         Cannoli::Log::error("proxy_pass: bad target " . $target);
         return ::bad_gateway(502, {"upstream_addr" => "-"});
