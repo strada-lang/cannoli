@@ -27,9 +27,24 @@ $EXTRA
 [headers]
 X-Content-Type-Options = nosniff
 EOF
-$BIN --config hard.conf --demo > hard.log 2>&1 &
-MPID=$!
-for _ in $(seq 1 50); do curl -s -o /dev/null http://127.0.0.1:$PORT/hello && break; sleep 0.1; done
+# Start the server; on a port someone else took meanwhile, try another.
+UP=0
+for attempt in 1 2 3; do
+  $BIN --config hard.conf --demo > hard.log 2>&1 &
+  MPID=$!
+  for _ in $(seq 1 150); do
+    curl -s -o /dev/null http://127.0.0.1:$PORT/hello && { UP=1; break; }
+    kill -0 $MPID 2>/dev/null || break
+    sleep 0.1
+  done
+  [ $UP = 1 ] && break
+  echo "  (server did not start on port $PORT, attempt $attempt:)"; tail -5 hard.log | sed 's/^/    /'
+  kill -9 $MPID 2>/dev/null; wait $MPID 2>/dev/null
+  NEWPORT=$(( 20000 + RANDOM % 20000 ))
+  sed -i "s/^port = $PORT\$/port = $NEWPORT/" hard.conf
+  PORT=$NEWPORT
+done
+[ $UP = 1 ] || { echo "  FAIL: the server never started"; exit 1; }
 pass() { echo "  PASS: $*"; }
 fail() { echo "  FAIL: $*"; FAILS=$((FAILS+1)); }
 FAILS=0
