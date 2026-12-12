@@ -302,9 +302,9 @@ func Cannoli_Router_any_m(scalar $router, str $pattern, scalar $handler, scalar 
 }
 
 # Match a request against routes and return the matching route
-func Cannoli_Router_match(scalar $router, hash %req) scalar {
-    my str $method = $req{"method"};
-    my str $path = $req{"path"};
+func Cannoli_Router_match(scalar $router, scalar $req) scalar {
+    my str $method = $req->{"method"};
+    my str $path = $req->{"path"};
     my scalar $routes = $router->{"routes"};
     my int $num_routes = scalar(@{$routes});
 
@@ -398,8 +398,8 @@ func Cannoli_Router_invoke_cannoli_handler(scalar $handler, scalar $c, scalar $a
 # Run after-middleware once the response is decided -- including when a
 # middleware short-circuited the chain -- and carry any response headers it
 # set on $c into the response that won.
-func Cannoli_Router_run_after_middleware(scalar $after_mw, scalar $c, hash %res) hash {
-    if (!defined($after_mw) || scalar(@{$after_mw}) == 0) { return %res; }
+func Cannoli_Router_run_after_middleware(scalar $after_mw, scalar $c, scalar $res) hash {
+    if (!defined($after_mw) || scalar(@{$after_mw}) == 0) { return %{$res}; }
     my hash %before = ();
     my scalar $hdrs = $c->{"_res_headers"};
     if (defined($hdrs)) {
@@ -409,20 +409,20 @@ func Cannoli_Router_run_after_middleware(scalar $after_mw, scalar $c, hash %res)
         $mw->($c);
     }
     $hdrs = $c->{"_res_headers"};
-    if (defined($hdrs) && $res{"sent"} != 1) {
+    if (defined($hdrs) && $res->{"sent"} != 1) {
         foreach my str $k (keys(%{$hdrs})) {
             my scalar $v = $hdrs->{$k};
             if (!exists(%before, $k) || $before{$k} ne $v) {
                 if (ref($v) eq "ARRAY") {
-                    if (!defined($res{"headers"})) { $res{"headers"} = {}; }
-                    $res{"headers"}->{$k} = $v;
+                    if (!defined($res->{"headers"})) { $res->{"headers"} = {}; }
+                    $res->{"headers"}->{$k} = $v;
                 } else {
-                    Cannoli::Response::header(%res, $k, "" . $v);
+                    Cannoli::Response::header($res, $k, "" . $v);
                 }
             }
         }
     }
-    return %res;
+    return %{$res};
 }
 
 func Cannoli_Router_run_middleware_chain(scalar $middlewares, scalar $c, int $idx, scalar $final_handler, scalar $after_mw = undef) hash {
@@ -446,15 +446,15 @@ func Cannoli_Router_run_middleware_chain(scalar $middlewares, scalar $c, int $id
 }
 
 # Dispatch a request to the appropriate handler (with middleware support)
-func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
-    my scalar $match_result = ::match($router, %req);
+func Cannoli_Router_dispatch(scalar $router, scalar $req) hash {
+    my scalar $match_result = ::match($router, $req);
 
     if (!defined($match_result)) {
         # No route matched - check for custom 404 handlers
         # First try error code handler
         my scalar $code_handler = ::get_error_handler($router, 404);
         if (defined($code_handler)) {
-            my scalar $c = Cannoli::new(%req);
+            my scalar $c = Cannoli::new($req);
             $c->{"_error_code"} = 404;
             $code_handler->($c);
             return $c->build_response();
@@ -463,7 +463,7 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
         # Then try the legacy not_found_handler
         my scalar $not_found = $router->{"not_found_handler"};
         if (defined($not_found)) {
-            return $not_found->(%req);
+            return $not_found->(%{$req});
         }
 
         # Default 404 response
@@ -475,16 +475,16 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
     my scalar $captures = $match_result->{"captures"};
 
     # Store captures in request
-    $req{"captures"} = $captures;
+    $req->{"captures"} = $captures;
 
     # Map captures to named parameters if route has param_names
     my scalar $param_names = $route->{"param_names"};
     if (defined($param_names) && scalar(@{$param_names}) > 0) {
         # Ensure params hash exists
-        if (!exists(%req, "params")) {
-            $req{"params"} = {};
+        if (!exists(%{$req}, "params")) {
+            $req->{"params"} = {};
         }
-        my scalar $params = $req{"params"};
+        my scalar $params = $req->{"params"};
 
         # Map each capture to its named parameter
         my int $num_params = scalar(@{$param_names});
@@ -507,7 +507,7 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
     try {
         if ($use_cannoli == 1) {
             # Cannoli-style handler: receives Cannoli object
-            my scalar $c = Cannoli::new(%req);
+            my scalar $c = Cannoli::new($req);
 
             # Build middleware chain: global -> route-specific -> handler
             my array @all_middleware = ();
@@ -537,10 +537,10 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
             } else {
                 %chain_res = ::invoke_cannoli_handler($handler, $c, undef);
             }
-            return ::run_after_middleware($router->{"after_middleware"}, $c, %chain_res);
+            return ::run_after_middleware($router->{"after_middleware"}, $c, \%chain_res);
         } else {
             # Classic handler: receives hash, returns hash (no middleware support)
-            my hash %result = $handler->(%req);
+            my hash %result = $handler->(%{$req});
             return %result;
         }
     } catch ($error) {
@@ -548,7 +548,7 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
         # First try error code handler
         my scalar $code_handler = ::get_error_handler($router, 500);
         if (defined($code_handler)) {
-            my scalar $c = Cannoli::new(%req);
+            my scalar $c = Cannoli::new($req);
             $c->{"_error_code"} = 500;
             $c->{"_error_message"} = $error;
             $code_handler->($c);
@@ -558,12 +558,12 @@ func Cannoli_Router_dispatch(scalar $router, hash %req) hash {
         # Then try generic error handler
         my scalar $err_handler = $router->{"error_handler"};
         if (defined($err_handler)) {
-            $req{"_error"} = $error;
-            return $err_handler->(%req);
+            $req->{"_error"} = $error;
+            return $err_handler->(%{$req});
         }
 
         # Default 500 response: log the details, don't show them to clients
-        Cannoli::Log::error("handler for " . $req{"method"} . " " . $req{"path"} . " died: " . $error);
+        Cannoli::Log::error("handler for " . $req->{"method"} . " " . $req->{"path"} . " died: " . $error);
         return Cannoli::Response::internal_error("");
     }
 }

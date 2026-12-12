@@ -246,14 +246,14 @@ func Cannoli_FastCGI_header_from_cgi(str $name) str {
 }
 
 # Build FCGI_STDOUT response
-func Cannoli_FastCGI_build_response(hash %res, int $request_id) str {
+func Cannoli_FastCGI_build_response(scalar $res, int $request_id) str {
     # A static response the HTTP server would stream from disk: inline it
-    if (exists(%res, "_file")) {
-        $res{"body"} = Cannoli::Server::file_chunk($res{"_file"}, $res{"_file_offset"}, $res{"_file_length"});
-        delete($res{"_file"});
+    if (exists(%{$res}, "_file")) {
+        $res->{"body"} = Cannoli::Server::file_chunk($res->{"_file"}, $res->{"_file_offset"}, $res->{"_file_length"});
+        delete($res->{"_file"});
     }
     # Build HTTP response
-    my str $http_response = Cannoli::Response::build(%res);
+    my str $http_response = Cannoli::Response::build($res);
 
     # Note: FastCGI expects CGI Status: header rather than an HTTP/1.1 status line,
     # or nginx/Apache CGI response headers. Keep HTTP headers and prepend Status:
@@ -338,34 +338,34 @@ my scalar $g_fcgi_server = undef;     # the server (libraries + router) requests
 
 # Attach a request body that arrived apart from the headers (FastCGI STDIN,
 # CGI standard input) and parse it as Cannoli::Request::parse would.
-func Cannoli_FastCGI_request_body(hash %req, str $stdin_data) void {
-    $req{"body"} = $stdin_data;
-    my str $method = $req{"method"};
+func Cannoli_FastCGI_request_body(scalar $req, str $stdin_data) void {
+    $req->{"body"} = $stdin_data;
+    my str $method = $req->{"method"};
     if (($method eq "POST" || $method eq "PUT" || $method eq "PATCH") && core::byte_length($stdin_data) > 0) {
-        my str $ct = $req{"content_type"};
+        my str $ct = $req->{"content_type"};
         if (index(lc($ct), "multipart/form-data") >= 0) {
             my str $boundary = Cannoli::Request::extract_boundary($ct);
             if (length($boundary) > 0) {
                 my hash %multipart = Cannoli::Request::parse_multipart($stdin_data, $boundary);
-                $req{"files"} = $multipart{"files"};
-                my hash %merged = %{$req{"params"}};
+                $req->{"files"} = $multipart{"files"};
+                my hash %merged = %{$req->{"params"}};
                 my scalar $mp_params = $multipart{"params"};
                 foreach my str $mk (keys(%{$mp_params})) {
                     $merged{$mk} = $mp_params->{$mk};
                 }
-                $req{"params"} = \%merged;
+                $req->{"params"} = \%merged;
             }
         } elsif (index($ct, "application/x-www-form-urlencoded") >= 0) {
             my scalar $body_params = Cannoli::Request::parse_query($stdin_data);
-            my hash %merged = %{$req{"params"}};
+            my hash %merged = %{$req->{"params"}};
             foreach my str $bk (keys(%{$body_params})) {
                 $merged{$bk} = $body_params->{$bk};
             }
-            $req{"params"} = \%merged;
+            $req->{"params"} = \%merged;
         }
     }
-    if (!exists(%req, "files")) {
-        $req{"files"} = {};
+    if (!exists(%{$req}, "files")) {
+        $req->{"files"} = {};
     }
 }
 
@@ -456,7 +456,7 @@ func Cannoli_FastCGI_handle_request(int $fd, scalar $router) int {
 
     # Build request from params
     my hash %req = ::params_to_request(%params);
-    ::request_body(%req, $stdin_data);
+    ::request_body(\%req, $stdin_data);
 
     # Dispatch: through the server (libraries, then the router) when there
     # is one, as for HTTP and CGI requests
@@ -472,7 +472,7 @@ func Cannoli_FastCGI_handle_request(int $fd, scalar $router) int {
             $fc_c = $d->{"c"};
             $fc_after = $d->{"after"};
         } elsif (defined($router)) {
-            %res = Cannoli::Router::dispatch($router, %req);
+            %res = Cannoli::Router::dispatch($router, \%req);
         } else {
             %res = Cannoli::Response::text(200, "Cannoli FastCGI server running");
         }
@@ -482,14 +482,14 @@ func Cannoli_FastCGI_handle_request(int $fd, scalar $router) int {
     }
     Cannoli::Server::sb_watch(0);
     if (!exists(%{$res{"headers"} // {}}, "Date")) {
-        Cannoli::Response::header(%res, "Date", Cannoli::Server::http_date());
+        Cannoli::Response::header(\%res, "Date", Cannoli::Server::http_date());
     }
 
     # Send response
-    my str $response = ::build_response(%res, $request_id);
+    my str $response = ::build_response(\%res, $request_id);
     if (core::write_fd($fd, $response) <= 0) { return 0; }
 
-    Cannoli::Log::request_timed(%req, %res, core::mono_ms() - $t0);
+    Cannoli::Log::request_timed(\%req, \%res, core::mono_ms() - $t0);
     if (defined($fc_after) && defined($fc_c)) {
         try { Cannoli::Server::lib_after($fc_after, $fc_c, core::mono_ms() - $t0); } catch ($ae) { Cannoli::Log::error("cannoli_after_request: " . $ae); }
     }

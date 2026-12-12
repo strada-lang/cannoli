@@ -237,17 +237,17 @@ func Cannoli_Config_trim(str $s) str {
 }
 
 # Get a string configuration value with fallback
-func Cannoli_Config_get_str(hash %config, str $key, str $fallback) str {
-    if (exists(%config, $key)) {
-        return $config{$key};
+func Cannoli_Config_get_str(scalar $config, str $key, str $fallback) str {
+    if (exists(%{$config}, $key)) {
+        return $config->{$key};
     }
     return $fallback;
 }
 
 # Get an integer configuration value with fallback
-func Cannoli_Config_get_int(hash %config, str $key, int $fallback) int {
-    if (exists(%config, $key)) {
-        my str $val = ::trim("" . $config{$key});
+func Cannoli_Config_get_int(scalar $config, str $key, int $fallback) int {
+    if (exists(%{$config}, $key)) {
+        my str $val = ::trim("" . $config->{$key});
         if (length($val) == 0) { return $fallback; }
         return $val + 0;
     }
@@ -255,12 +255,12 @@ func Cannoli_Config_get_int(hash %config, str $key, int $fallback) int {
 }
 
 # Get a boolean configuration value (0/1, true/false, yes/no)
-func Cannoli_Config_get_bool(hash %config, str $key, int $fallback) int {
-    if (!exists(%config, $key)) {
+func Cannoli_Config_get_bool(scalar $config, str $key, int $fallback) int {
+    if (!exists(%{$config}, $key)) {
         return $fallback;
     }
 
-    my str $val = lc(::trim("" . $config{$key}));
+    my str $val = lc(::trim("" . $config->{$key}));
     if ($val eq "1" || $val eq "true" || $val eq "yes" || $val eq "on") {
         return 1;
     }
@@ -273,9 +273,9 @@ func Cannoli_Config_get_bool(hash %config, str $key, int $fallback) int {
 # Validate the server settings before opening sockets or loading libraries.
 # Returns an array reference of human-readable errors. Applications may add
 # their own sections; only Cannoli-owned keys are checked here.
-func Cannoli_Config_validate_uint(hash %config, scalar $errors, str $key, int $minimum, int $maximum) void {
-    if (!exists(%config, $key)) { return; }
-    my str $raw = trim("" . $config{$key});
+func Cannoli_Config_validate_uint(scalar $config, scalar $errors, str $key, int $minimum, int $maximum) void {
+    if (!exists(%{$config}, $key)) { return; }
+    my str $raw = trim("" . $config->{$key});
     if ($raw !~ /^[0-9]+$/) {
         push(@{$errors}, $key . " must be an integer");
         return;
@@ -288,107 +288,107 @@ func Cannoli_Config_validate_uint(hash %config, scalar $errors, str $key, int $m
     }
 }
 
-func Cannoli_Config_validate_bool(hash %config, scalar $errors, str $key) void {
-    if (!exists(%config, $key)) { return; }
-    my str $raw = lc(trim("" . $config{$key}));
+func Cannoli_Config_validate_bool(scalar $config, scalar $errors, str $key) void {
+    if (!exists(%{$config}, $key)) { return; }
+    my str $raw = lc(trim("" . $config->{$key}));
     if ($raw !~ /^(0|1|true|false|yes|no|on|off)$/) {
         push(@{$errors}, $key . " must be a boolean (0/1, true/false, yes/no, on/off)");
     }
 }
 
-func Cannoli_Config_validate(hash %config) scalar {
+func Cannoli_Config_validate(scalar $config) scalar {
     my scalar $errors = [];
 
-    ::validate_uint(%config, $errors, "server.port", 1, 65535);
-    ::validate_uint(%config, $errors, "server.workers", 1, 65536);
-    ::validate_uint(%config, $errors, "server.max_requests", 0, -1);   # 0 = never recycle
-    ::validate_uint(%config, $errors, "server.timeout", 1, 86400);
-    ::validate_uint(%config, $errors, "server.keep_alive_timeout", 1, 86400);
-    ::validate_uint(%config, $errors, "server.loop_acceptors", 1, 1024);
-    ::validate_uint(%config, $errors, "server.backlog", 1, 1048576);
-    ::validate_uint(%config, $errors, "server.max_body_size", 1, -1);
-    ::validate_uint(%config, $errors, "server.max_header_size", 1, -1);
-    ::validate_uint(%config, $errors, "server.tick_interval", 0, -1);
-    ::validate_uint(%config, $errors, "server.tick_max", 0, -1);
-    ::validate_uint(%config, $errors, "server.tickers", 1, 65536);
-    ::validate_uint(%config, $errors, "ssl.port", 1, 65535);
-    ::validate_uint(%config, $errors, "server.header_timeout", 1, 3600);
-    ::validate_uint(%config, $errors, "server.body_min_rate", 0, -1);
-    ::validate_uint(%config, $errors, "server.write_timeout", 1, 86400);
-    ::validate_uint(%config, $errors, "server.shutdown_timeout", 1, 86400);
-    ::validate_uint(%config, $errors, "server.handler_timeout", 0, 86400);
-    ::validate_uint(%config, $errors, "server.body_spool_size", 0, -1);
-    ::validate_uint(%config, $errors, "server.keep_alive_requests", 0, -1);
-    ::validate_uint(%config, $errors, "log.rotate_keep", 1, 1000);
-    if (exists(%config, "log.rotate_size") && uc(trim("" . $config{"log.rotate_size"})) !~ /^[0-9]+[KMG]?$/) {
+    ::validate_uint($config, $errors, "server.port", 1, 65535);
+    ::validate_uint($config, $errors, "server.workers", 1, 65536);
+    ::validate_uint($config, $errors, "server.max_requests", 0, -1);   # 0 = never recycle
+    ::validate_uint($config, $errors, "server.timeout", 1, 86400);
+    ::validate_uint($config, $errors, "server.keep_alive_timeout", 1, 86400);
+    ::validate_uint($config, $errors, "server.loop_acceptors", 1, 1024);
+    ::validate_uint($config, $errors, "server.backlog", 1, 1048576);
+    ::validate_uint($config, $errors, "server.max_body_size", 1, -1);
+    ::validate_uint($config, $errors, "server.max_header_size", 1, -1);
+    ::validate_uint($config, $errors, "server.tick_interval", 0, -1);
+    ::validate_uint($config, $errors, "server.tick_max", 0, -1);
+    ::validate_uint($config, $errors, "server.tickers", 1, 65536);
+    ::validate_uint($config, $errors, "ssl.port", 1, 65535);
+    ::validate_uint($config, $errors, "server.header_timeout", 1, 3600);
+    ::validate_uint($config, $errors, "server.body_min_rate", 0, -1);
+    ::validate_uint($config, $errors, "server.write_timeout", 1, 86400);
+    ::validate_uint($config, $errors, "server.shutdown_timeout", 1, 86400);
+    ::validate_uint($config, $errors, "server.handler_timeout", 0, 86400);
+    ::validate_uint($config, $errors, "server.body_spool_size", 0, -1);
+    ::validate_uint($config, $errors, "server.keep_alive_requests", 0, -1);
+    ::validate_uint($config, $errors, "log.rotate_keep", 1, 1000);
+    if (exists(%{$config}, "log.rotate_size") && uc(trim("" . $config->{"log.rotate_size"})) !~ /^[0-9]+[KMG]?$/) {
         push(@{$errors}, "log.rotate_size must be a size in bytes (K, M or G suffix allowed; 0 = off)");
     }
-    ::validate_uint(%config, $errors, "server.max_connections_per_ip", 0, -1);
-    ::validate_uint(%config, $errors, "server.rate_limit", 0, -1);
-    ::validate_uint(%config, $errors, "server.rate_limit_window", 1, 3600);
-    my str $health = Cannoli::Config::get_str(%config, "server.health_path", "");
+    ::validate_uint($config, $errors, "server.max_connections_per_ip", 0, -1);
+    ::validate_uint($config, $errors, "server.rate_limit", 0, -1);
+    ::validate_uint($config, $errors, "server.rate_limit_window", 1, 3600);
+    my str $health = Cannoli::Config::get_str($config, "server.health_path", "");
     if (length($health) > 0 && substr($health, 0, 1) ne "/") {
         push(@{$errors}, "server.health_path must start with /");
     }
-    my str $vcm = lc(Cannoli::Config::get_str(%config, "ssl.verify_client", "off"));
+    my str $vcm = lc(Cannoli::Config::get_str($config, "ssl.verify_client", "off"));
     if ($vcm ne "off" && $vcm ne "optional" && $vcm ne "on") {
         push(@{$errors}, "ssl.verify_client must be off, optional or on");
     } elsif ($vcm ne "off") {
-        my str $cca = Cannoli::Config::get_str(%config, "ssl.client_ca", "");
+        my str $cca = Cannoli::Config::get_str($config, "ssl.client_ca", "");
         if (length($cca) == 0) { push(@{$errors}, "ssl.verify_client needs ssl.client_ca (the CAs that sign client certificates)"); }
         elsif (!core::is_file($cca)) { push(@{$errors}, "ssl.client_ca is not a readable file: " . $cca); }
-        my str $ccrl = Cannoli::Config::get_str(%config, "ssl.client_crl", "");
+        my str $ccrl = Cannoli::Config::get_str($config, "ssl.client_crl", "");
         if (length($ccrl) > 0 && !core::is_file($ccrl)) { push(@{$errors}, "ssl.client_crl is not a readable file: " . $ccrl); }
     }
-    ::validate_uint(%config, $errors, "ssl.verify_depth", 0, 100);
-    my str $minv = Cannoli::Config::get_str(%config, "ssl.min_version", "1.2");
+    ::validate_uint($config, $errors, "ssl.verify_depth", 0, 100);
+    my str $minv = Cannoli::Config::get_str($config, "ssl.min_version", "1.2");
     if ($minv ne "1.2" && $minv ne "1.3") {
         push(@{$errors}, "ssl.min_version must be 1.2 or 1.3");
     }
 
     foreach my str $key ("server.http", "server.keep_alive", "server.loop_workers", "server.request_id", "server.tokens", "app.library_prefixes", "server.body_in_memory", "server.sendfile", "server.aio", "server.http2", "server.http2_cleartext", "server.http3", "ssl.enabled", "ssl.only", "fastcgi.enabled", "cgi.enabled", "admin.enabled", "static.listing") {
-        ::validate_bool(%config, $errors, $key);
+        ::validate_bool($config, $errors, $key);
     }
 
-    my str $level = lc(Cannoli::Config::get_str(%config, "log.level", "info"));
+    my str $level = lc(Cannoli::Config::get_str($config, "log.level", "info"));
     if ($level !~ /^(error|warn|info|debug)$/) {
         push(@{$errors}, "log.level must be error, warn, info, or debug");
     }
 
-    my int $ssl_enabled = Cannoli::Config::get_bool(%config, "ssl.enabled", 0);
-    my int $ssl_only = Cannoli::Config::get_bool(%config, "ssl.only", 0);
+    my int $ssl_enabled = Cannoli::Config::get_bool($config, "ssl.enabled", 0);
+    my int $ssl_only = Cannoli::Config::get_bool($config, "ssl.only", 0);
     if ($ssl_only == 1 && $ssl_enabled != 1) {
         push(@{$errors}, "ssl.only requires ssl.enabled");
     }
     if ($ssl_enabled == 1) {
-        my str $cert = Cannoli::Config::get_str(%config, "ssl.cert", "");
-        my str $key = Cannoli::Config::get_str(%config, "ssl.key", "");
+        my str $cert = Cannoli::Config::get_str($config, "ssl.cert", "");
+        my str $key = Cannoli::Config::get_str($config, "ssl.key", "");
         if (length($cert) == 0) { push(@{$errors}, "ssl.cert is required when SSL is enabled"); }
         elsif (!core::is_file($cert)) { push(@{$errors}, "ssl.cert is not a readable file: " . $cert); }
         if (length($key) == 0) { push(@{$errors}, "ssl.key is required when SSL is enabled"); }
         elsif (!core::is_file($key)) { push(@{$errors}, "ssl.key is not a readable file: " . $key); }
 
-        my int $http_enabled = Cannoli::Config::get_bool(%config, "server.http", 1);
+        my int $http_enabled = Cannoli::Config::get_bool($config, "server.http", 1);
         if ($http_enabled == 1 && $ssl_only == 0) {
-            my int $http_port = Cannoli::Config::get_int(%config, "server.port", 8080);
-            my int $https_port = Cannoli::Config::get_int(%config, "ssl.port", 443);
+            my int $http_port = Cannoli::Config::get_int($config, "server.port", 8080);
+            my int $https_port = Cannoli::Config::get_int($config, "ssl.port", 443);
             if ($http_port == $https_port) {
                 push(@{$errors}, "server.port and ssl.port cannot be equal unless ssl.only is enabled");
             }
         }
     }
 
-    if (exists(%config, "static.root")) {
-        my str $root = trim("" . $config{"static.root"});
+    if (exists(%{$config}, "static.root")) {
+        my str $root = trim("" . $config->{"static.root"});
         if (length($root) > 0 && !core::is_dir($root)) {
             push(@{$errors}, "static.root is not a directory: " . $root);
         }
     }
 
-    foreach my str $ck (keys(%config)) {
+    foreach my str $ck (keys(%{$config})) {
         if (length($ck) > 8 && substr($ck, 0, 8) eq "headers.") {
             my str $hname = substr($ck, 8, length($ck) - 8);
-            my str $hval = "" . $config{$ck};
+            my str $hval = "" . $config->{$ck};
             if (Cannoli::Response::valid_header_name($hname) == 0) {
                 push(@{$errors}, $ck . ": not a valid header name");
             } elsif ($hval =~ /[\x00-\x08\x0a-\x1f\x7f]/) {
@@ -397,7 +397,7 @@ func Cannoli_Config_validate(hash %config) scalar {
         }
     }
 
-    my str $pid_file = Cannoli::Config::get_str(%config, "server.pid_file", "");
+    my str $pid_file = Cannoli::Config::get_str($config, "server.pid_file", "");
     if (length($pid_file) > 0) {
         my str $pid_dir = core::dirname($pid_file);
         if (length($pid_dir) > 0 && !core::is_dir($pid_dir)) {
@@ -405,24 +405,24 @@ func Cannoli_Config_validate(hash %config) scalar {
         }
     }
 
-    my str $admin_path = Cannoli::Config::get_str(%config, "admin.path", "/__admin");
+    my str $admin_path = Cannoli::Config::get_str($config, "admin.path", "/__admin");
     if (length($admin_path) == 0 || substr($admin_path, 0, 1) ne "/") {
         push(@{$errors}, "admin.path must start with /");
     }
-    Cannoli::Edge::check(%config, $errors);
-    my str $lf = Cannoli::Config::get_str(%config, "log.format", "");
+    Cannoli::Edge::check($config, $errors);
+    my str $lf = Cannoli::Config::get_str($config, "log.format", "");
     if (index($lf, "\n") >= 0) { push(@{$errors}, "log.format must be one line"); }
 
     return $errors;
 }
 
 # Set a configuration value
-func Cannoli_Config_set(hash %config, str $key, str $value) void {
-    $config{$key} = $value;
+func Cannoli_Config_set(scalar $config, str $key, str $value) void {
+    $config->{$key} = $value;
 }
 
 # Merge command line args into config
-func Cannoli_Config_merge_args(hash %config, int $argc, array @argv) hash {
+func Cannoli_Config_merge_args(scalar $config, int $argc, array @argv) hash {
     my int $i = 1;
 
     while ($i < $argc) {
@@ -431,48 +431,48 @@ func Cannoli_Config_merge_args(hash %config, int $argc, array @argv) hash {
         if ($arg eq "-p" || $arg eq "--port") {
             if ($i + 1 < $argc) {
                 $i = $i + 1;
-                $config{"server.port"} = $argv[$i];
+                $config->{"server.port"} = $argv[$i];
             }
         } elsif ($arg eq "-h" || $arg eq "--host") {
             if ($i + 1 < $argc) {
                 $i = $i + 1;
-                $config{"server.host"} = $argv[$i];
+                $config->{"server.host"} = $argv[$i];
             }
         } elsif ($arg eq "-w" || $arg eq "--workers") {
             if ($i + 1 < $argc) {
                 $i = $i + 1;
-                $config{"server.workers"} = $argv[$i];
+                $config->{"server.workers"} = $argv[$i];
             }
         } elsif ($arg eq "--no-keep-alive") {
-            $config{"server.keep_alive"} = "0";
+            $config->{"server.keep_alive"} = "0";
         } elsif ($arg eq "--cgi") {
-            $config{"cgi.enabled"} = "1";
+            $config->{"cgi.enabled"} = "1";
         } elsif ($arg eq "--http2") {
-            $config{"server.http2"} = "1";
+            $config->{"server.http2"} = "1";
         } elsif ($arg eq "--http3") {
-            $config{"server.http3"} = "1";
+            $config->{"server.http3"} = "1";
         } elsif ($arg eq "--fastcgi") {
-            $config{"fastcgi.enabled"} = "1";
+            $config->{"fastcgi.enabled"} = "1";
         } elsif ($arg eq "--socket") {
             if ($i + 1 < $argc) {
                 $i = $i + 1;
-                $config{"fastcgi.socket"} = $argv[$i];
-                $config{"fastcgi.enabled"} = "1";
+                $config->{"fastcgi.socket"} = $argv[$i];
+                $config->{"fastcgi.enabled"} = "1";
             }
         }
 
         $i = $i + 1;
     }
 
-    return %config;
+    return %{$config};
 }
 
 # Extract library routes from config
 # Looks for keys like "library./api" = "api.so"
 # Returns array reference of hashes with {prefix, path}
-func Cannoli_Config_get_library_routes(hash %config) scalar {
+func Cannoli_Config_get_library_routes(scalar $config) scalar {
     my scalar $routes = [];
-    my array @k = keys(%config);
+    my array @k = keys(%{$config});
     my int $i = 0;
 
     while ($i < scalar(@k)) {
@@ -480,7 +480,7 @@ func Cannoli_Config_get_library_routes(hash %config) scalar {
         # Look for keys starting with "library."
         if (length($key) > 8 && substr($key, 0, 8) eq "library.") {
             my str $prefix = substr($key, 8, length($key) - 8);
-            my str $lib_path = $config{$key};
+            my str $lib_path = $config->{$key};
 
             my hash %route = ();
             $route{"prefix"} = $prefix;
@@ -515,14 +515,14 @@ func Cannoli_Config_get_library_routes(hash %config) scalar {
 }
 
 # Print configuration (for debugging)
-func Cannoli_Config_dump(hash %config) void {
+func Cannoli_Config_dump(scalar $config) void {
     say("=== Configuration ===");
-    my array @k = keys(%config);
+    my array @k = keys(%{$config});
     my int $i = 0;
     while ($i < scalar(@k)) {
         my str $key = $k[$i];
         if (substr($key, 0, 1) eq "_") { $i = $i + 1; next; }
-        say("  " . $key . " = " . $config{$key});
+        say("  " . $key . " = " . $config->{$key});
         $i = $i + 1;
     }
     say("");

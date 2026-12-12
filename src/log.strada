@@ -58,11 +58,11 @@ func Cannoli_Log_parse_size(str $raw) int {
 # Initialize logging
 my str $g_access_format = "";   # [log] format = '...' (nginx log_format variables)
 
-func Cannoli_Log_init(hash %config) void {
-    $g_access_format = Cannoli::Config::get_str(%config, "log.format", "");
-    $g_error_log_file = Cannoli::Config::get_str(%config, "log.error_file", "");
-    $g_access_log_file = Cannoli::Config::get_str(%config, "log.access_file", "");
-    my str $level_str = lc(trim(Cannoli::Config::get_str(%config, "log.level", "info")));
+func Cannoli_Log_init(scalar $config) void {
+    $g_access_format = Cannoli::Config::get_str($config, "log.format", "");
+    $g_error_log_file = Cannoli::Config::get_str($config, "log.error_file", "");
+    $g_access_log_file = Cannoli::Config::get_str($config, "log.access_file", "");
+    my str $level_str = lc(trim(Cannoli::Config::get_str($config, "log.level", "info")));
 
     # Set log level
     if ($level_str eq "error") {
@@ -77,19 +77,19 @@ func Cannoli_Log_init(hash %config) void {
 
     # log.rotate_size (bytes, with an optional K/M/G suffix; 0 = off) and
     # log.rotate_keep (old files kept)
-    $g_rotate_size = ::parse_size(Cannoli::Config::get_str(%config, "log.rotate_size", "0"));
-    my int $keep = Cannoli::Config::get_int(%config, "log.rotate_keep", 5);
+    $g_rotate_size = ::parse_size(Cannoli::Config::get_str($config, "log.rotate_size", "0"));
+    my int $keep = Cannoli::Config::get_int($config, "log.rotate_keep", 5);
     if ($keep > 0) { $g_rotate_keep = $keep; }
 
     # Check if logging to stdout is enabled (--debug flag)
-    my str $to_stdout = Cannoli::Config::get_str(%config, "log.to_stdout", "0");
+    my str $to_stdout = Cannoli::Config::get_str($config, "log.to_stdout", "0");
     if ($to_stdout eq "1") {
         $g_log_to_stdout = 1;
         $g_log_to_stderr = 1;
     }
 
     # Get log format string
-    $g_log_format = Cannoli::Config::get_str(%config, "log.format", "%m %p %s %b %Tms");
+    $g_log_format = Cannoli::Config::get_str($config, "log.format", "%m %p %s %b %Tms");
 
     # Test open error log
     if (length($g_error_log_file) > 0) {
@@ -320,29 +320,29 @@ func Cannoli_Log_access(str $remote_ip, str $method, str $path, str $protocol, i
 }
 
 # Convenience function for logging a request with timing
-func Cannoli_Log_request_timed(hash %req, hash %res, int $time_ms) void {
+func Cannoli_Log_request_timed(scalar $req, scalar $res, int $time_ms) void {
     if (length($g_access_format) > 0) {
-        my scalar $ectx = exists(%req, "_edge_ctx") ? $req{"_edge_ctx"} : undef;
+        my scalar $ectx = exists(%{$req}, "_edge_ctx") ? $req->{"_edge_ctx"} : undef;
         my scalar $edge = defined($ectx) ? $ectx->{"edge"} : undef;
-        ::access_line(Cannoli::Edge::log_line($g_access_format, $edge, %req, %res, $time_ms, $ectx));
+        ::access_line(Cannoli::Edge::log_line($g_access_format, $edge, $req, $res, $time_ms, $ectx));
         return;
     }
     my str $remote_ip = "127.0.0.1";
-    if (exists(%req, "remote_addr") && defined($req{"remote_addr"}) && length($req{"remote_addr"}) > 0) {
-        $remote_ip = $req{"remote_addr"};
+    if (exists(%{$req}, "remote_addr") && defined($req->{"remote_addr"}) && length($req->{"remote_addr"}) > 0) {
+        $remote_ip = $req->{"remote_addr"};
     }
-    my str $method = $req{"method"};
-    my str $path = $req{"path"};
+    my str $method = $req->{"method"};
+    my str $path = $req->{"path"};
     my str $protocol = "HTTP/1.1";
-    if (exists(%req, "http_version") && defined($req{"http_version"}) && length($req{"http_version"}) > 0) {
-        $protocol = $req{"http_version"};
+    if (exists(%{$req}, "http_version") && defined($req->{"http_version"}) && length($req->{"http_version"}) > 0) {
+        $protocol = $req->{"http_version"};
     }
-    my int $status = $res{"status"};
-    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
+    my int $status = $res->{"status"};
+    my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
     my int $size = core::byte_length($body);
-    if (exists(%res, "_file_length")) { $size = $res{"_file_length"}; }   # streamed static file
-    my str $referer = Cannoli::Request::get_header(%req, "Referer");
-    my str $user_agent = Cannoli::Request::get_header(%req, "User-Agent");
+    if (exists(%{$res}, "_file_length")) { $size = $res->{"_file_length"}; }   # streamed static file
+    my str $referer = Cannoli::Request::get_header($req, "Referer");
+    my str $user_agent = Cannoli::Request::get_header($req, "User-Agent");
 
     ::access($remote_ip, $method, $path, $protocol, $status, $size, $referer, $user_agent, $time_ms);
 }
@@ -362,8 +362,8 @@ func Cannoli_Log_access_line(str $line) void {
 }
 
 # Convenience function for logging a Cannoli::Log::request(backwards compatible, 0ms timing)
-func Cannoli_Log_request(hash %req, hash %res) void {
-    ::request_timed(%req, %res, 0);
+func Cannoli_Log_request(scalar $req, scalar $res) void {
+    ::request_timed($req, $res, 0);
 }
 
 # ============================================================

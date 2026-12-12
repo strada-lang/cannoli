@@ -20,7 +20,7 @@ func build_lib(str $dir) str {
 func loaded(str $spec) int {
     my hash %cfg = Cannoli::Config::defaults();
     $cfg{"app.library"} = $spec;
-    my scalar $srv = Cannoli::Server::new(%cfg);
+    my scalar $srv = Cannoli::Server::new(\%cfg);
     return scalar(@{$srv->{"dispatch_funcs"}});
 }
 

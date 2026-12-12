@@ -36,57 +36,57 @@ package Cannoli;
 # Methods are defined on the Cannoli object package
 
 # Constructor - create from request hash
-func Cannoli_new(hash %req) scalar {
+func Cannoli_new(scalar $req) scalar {
     my hash %self = ();
 
     # Request data
-    $self{"_method"} = $req{"method"};
-    $self{"_path"} = $req{"path"};
-    $self{"_path_info"} = $req{"path_info"};
-    $self{"_query_string"} = $req{"query_string"};
-    $self{"_body"} = $req{"body"};
-    $self{"_headers"} = $req{"headers"};
-    $self{"_remote_addr"} = $req{"remote_addr"};
-    $self{"_content_type"} = $req{"content_type"};
-    $self{"_params"} = $req{"params"};
-    $self{"_captures"} = $req{"captures"};
-    $self{"_files"} = $req{"files"};
+    $self{"_method"} = $req->{"method"};
+    $self{"_path"} = $req->{"path"};
+    $self{"_path_info"} = $req->{"path_info"};
+    $self{"_query_string"} = $req->{"query_string"};
+    $self{"_body"} = $req->{"body"};
+    $self{"_headers"} = $req->{"headers"};
+    $self{"_remote_addr"} = $req->{"remote_addr"};
+    $self{"_content_type"} = $req->{"content_type"};
+    $self{"_params"} = $req->{"params"};
+    $self{"_captures"} = $req->{"captures"};
+    $self{"_files"} = $req->{"files"};
     $self{"_variables"} = {};
     $self{"_document_root"} = "";
 
     # Extract Accept-Encoding for compression support
-    my str $accept_enc = Cannoli::Request::get_header(%req, "Accept-Encoding");
+    my str $accept_enc = Cannoli::Request::get_header($req, "Accept-Encoding");
     $self{"_req_accept_encoding"} = $accept_enc;
 
     # Effective scheme / client info (honors trusted proxies; see server)
-    $self{"_scheme"} = exists(%req, "scheme") ? $req{"scheme"} : (exists(%req, "_ssl") ? "https" : "http");
-    if (exists(%req, "request_id")) { $self{"_request_id"} = $req{"request_id"}; }
+    $self{"_scheme"} = exists(%{$req}, "scheme") ? $req->{"scheme"} : (exists(%{$req}, "_ssl") ? "https" : "http");
+    if (exists(%{$req}, "request_id")) { $self{"_request_id"} = $req->{"request_id"}; }
 
     # Socket/connection info for chunked responses
-    if (exists(%req, "_fd")) {
-        $self{"_fd"} = $req{"_fd"};
+    if (exists(%{$req}, "_fd")) {
+        $self{"_fd"} = $req->{"_fd"};
     }
-    if (exists(%req, "_client")) {
-        $self{"_client"} = $req{"_client"};
+    if (exists(%{$req}, "_client")) {
+        $self{"_client"} = $req->{"_client"};
     }
-    if (exists(%req, "body_file")) { $self{"_body_file"} = $req{"body_file"}; }
-    if (exists(%req, "_cgi")) { $self{"_cgi"} = 1; }
-    if (exists(%req, "_h2")) { $self{"_h2"} = 1; }
-    if (exists(%req, "script_name")) { $self{"_script_name"} = $req{"script_name"}; }
-    if (exists(%req, "ssl_client")) { $self{"_ssl_client"} = $req{"ssl_client"}; }
-    if (exists(%req, "_vars")) { $self{"_vars"} = $req{"_vars"}; }
-    if (exists(%req, "_conn_buffer")) { $self{"_conn_buffer"} = $req{"_conn_buffer"}; }
-    if (exists(%req, "_conn")) {
-        $self{"_conn"} = $req{"_conn"};
-        $self{"_server"} = $req{"_server"};
+    if (exists(%{$req}, "body_file")) { $self{"_body_file"} = $req->{"body_file"}; }
+    if (exists(%{$req}, "_cgi")) { $self{"_cgi"} = 1; }
+    if (exists(%{$req}, "_h2")) { $self{"_h2"} = 1; }
+    if (exists(%{$req}, "script_name")) { $self{"_script_name"} = $req->{"script_name"}; }
+    if (exists(%{$req}, "ssl_client")) { $self{"_ssl_client"} = $req->{"ssl_client"}; }
+    if (exists(%{$req}, "_vars")) { $self{"_vars"} = $req->{"_vars"}; }
+    if (exists(%{$req}, "_conn_buffer")) { $self{"_conn_buffer"} = $req->{"_conn_buffer"}; }
+    if (exists(%{$req}, "_conn")) {
+        $self{"_conn"} = $req->{"_conn"};
+        $self{"_server"} = $req->{"_server"};
     }
     # Library interface version (2: the response is taken from $c; see
     # Cannoli::Server::library_response). Libraries can test for it.
     $self{"_abi"} = 2;
-    if (exists(%req, "_ssl")) {
-        $self{"_ssl"} = $req{"_ssl"};
-        $self{"_ssl_conn"} = $req{"_ssl_conn"};
-        $self{"_ssl_fd"} = $req{"_ssl_fd"};
+    if (exists(%{$req}, "_ssl")) {
+        $self{"_ssl"} = $req->{"_ssl"};
+        $self{"_ssl_conn"} = $req->{"_ssl_conn"};
+        $self{"_ssl_fd"} = $req->{"_ssl_fd"};
     }
 
     # Response data
@@ -806,11 +806,11 @@ func Cannoli_framed_response(scalar $self, str $framed) str {
 func Cannoli_start_chunked(scalar $self) scalar {
     # Build a response hash with current settings
     my hash %res = Cannoli::Response::new();
-    Cannoli::Response::status(%res, $self->{"_res_status"});
+    Cannoli::Response::status(\%res, $self->{"_res_status"});
 
     # Set content type
     if (length($self->{"_res_content_type"}) > 0) {
-        Cannoli::Response::content_type(%res, $self->{"_res_content_type"});
+        Cannoli::Response::content_type(\%res, $self->{"_res_content_type"});
     }
 
     # Set custom headers
@@ -819,13 +819,13 @@ func Cannoli_start_chunked(scalar $self) scalar {
     my int $i = 0;
     while ($i < scalar(@hdr_names)) {
         my str $name = $hdr_names[$i];
-        ::copy_res_header(%res, $name, $custom_hdrs->{$name});
+        ::copy_res_header(\%res, $name, $custom_hdrs->{$name});
         $i = $i + 1;
     }
 
     if (exists(%{$self}, "_h2")) {
         # HTTP/2: the stream is collected and sent as one response
-        Cannoli::Response::remove_header(%res, "Content-Length");
+        Cannoli::Response::remove_header(\%res, "Content-Length");
         $self->{"_chunked"} = 1;
         $self->{"_h2_res"} = \%res;
         $self->{"_h2_body"} = "";
@@ -835,26 +835,26 @@ func Cannoli_start_chunked(scalar $self) scalar {
     if (exists(%{$self}, "_cgi")) {
         # CGI: headers in CGI form, then the body as plain bytes; the web
         # server does the framing towards the client.
-        Cannoli::Response::remove_header(%res, "Content-Length");
+        Cannoli::Response::remove_header(\%res, "Content-Length");
         $self->{"_chunked"} = 1;
-        Cannoli::CGI::write(Cannoli::CGI::head(Cannoli::Response::build_headers(%res)));
+        Cannoli::CGI::write(Cannoli::CGI::head(Cannoli::Response::build_headers(\%res)));
         return $self;
     }
 
-    Cannoli::Response::header(%res, "Transfer-Encoding", "chunked");
-    Cannoli::Response::remove_header(%res, "Content-Length");
+    Cannoli::Response::header(\%res, "Transfer-Encoding", "chunked");
+    Cannoli::Response::remove_header(\%res, "Content-Length");
     $self->{"_chunked"} = 1;
 
     if (exists(%{$self}, "_conn")) {
         # Through the server's connection layer: bounded by write_timeout,
         # parks in a loop worker, and carries the standard headers.
-        Cannoli::Server::stream_headers($self->{"_server"}, %res, exists(%{$self}, "_request_id") ? ("" . $self->{"_request_id"}) : "");
-        Cannoli::Server::stream_send($self->{"_server"}, $self->{"_conn"}, Cannoli::Response::build_headers(%res));
+        Cannoli::Server::stream_headers($self->{"_server"}, \%res, exists(%{$self}, "_request_id") ? ("" . $self->{"_request_id"}) : "");
+        Cannoli::Server::stream_send($self->{"_server"}, $self->{"_conn"}, Cannoli::Response::build_headers(\%res));
     } elsif (exists(%{$self}, "_ssl") && $self->{"_ssl"} == 1) {
-        Cannoli::TLS::write_all($self->{"_ssl_conn"}, Cannoli::Response::build_headers(%res));
+        Cannoli::TLS::write_all($self->{"_ssl_conn"}, Cannoli::Response::build_headers(\%res));
         $self->{"_chunked_ssl"} = 1;
     } else {
-        core::write_fd($self->{"_fd"}, Cannoli::Response::build_headers(%res));
+        core::write_fd($self->{"_fd"}, Cannoli::Response::build_headers(\%res));
     }
 
     return $self;
@@ -948,7 +948,7 @@ func Cannoli_ws_accept(scalar $self, str $protocol = "", str $allowed_origins = 
         $req{"_ssl_fd"} = $self->{"_ssl_fd"};
     }
 
-    my scalar $ws = Cannoli::WebSocket::accept(%req, $protocol);
+    my scalar $ws = Cannoli::WebSocket::accept(\%req, $protocol);
     if (defined($ws)) {
         $self->{"_ws_active"} = 1;
         $self->long_running();
@@ -1024,26 +1024,26 @@ func Cannoli_build_response(scalar $self) hash {
         my hash %rd = Cannoli::Response::redirect($self->{"_res_redirect"}, 0);
         my int $rd_status = $self->{"_res_status"};
         if ($rd_status >= 300 && $rd_status < 400) {
-            Cannoli::Response::status(%rd, $rd_status);
+            Cannoli::Response::status(\%rd, $rd_status);
         }
         my scalar $rd_hdrs = $self->{"_res_headers"};
         my array @rd_names = keys(%{$rd_hdrs});
         foreach my str $rd_name (@rd_names) {
-            ::copy_res_header(%rd, $rd_name, $rd_hdrs->{$rd_name});
+            ::copy_res_header(\%rd, $rd_name, $rd_hdrs->{$rd_name});
         }
         return %rd;
     }
 
     # Set status
-    Cannoli::Response::status(%res, $self->{"_res_status"});
+    Cannoli::Response::status(\%res, $self->{"_res_status"});
 
     # Set content type
     if (length($self->{"_res_content_type"}) > 0) {
-        Cannoli::Response::content_type(%res, $self->{"_res_content_type"});
+        Cannoli::Response::content_type(\%res, $self->{"_res_content_type"});
     }
 
     # Set body
-    Cannoli::Response::body(%res, $self->{"_res_body"});
+    Cannoli::Response::body(\%res, $self->{"_res_body"});
 
     # Set custom headers
     my scalar $custom_hdrs = $self->{"_res_headers"};
@@ -1051,7 +1051,7 @@ func Cannoli_build_response(scalar $self) hash {
     my int $i = 0;
     while ($i < scalar(@hdr_names)) {
         my str $name = $hdr_names[$i];
-        ::copy_res_header(%res, $name, $custom_hdrs->{$name});
+        ::copy_res_header(\%res, $name, $custom_hdrs->{$name});
         $i = $i + 1;
     }
 
@@ -1060,10 +1060,10 @@ func Cannoli_build_response(scalar $self) hash {
         if (exists(%{$self}, "_auto_compress")) {
             # Auto-compress based on Accept-Encoding
             my str $accept = $self->{"_req_accept_encoding"};
-            Cannoli::Response::auto_compress(%res, $accept);
+            Cannoli::Response::auto_compress(\%res, $accept);
         } else {
             # Force gzip compression
-            Cannoli::Response::compress_gzip(%res);
+            Cannoli::Response::compress_gzip(\%res);
         }
     }
 
@@ -1072,15 +1072,15 @@ func Cannoli_build_response(scalar $self) hash {
 
 # Copy one response header (a string, or an array ref for repeated
 # headers such as Set-Cookie) into a response hash.
-func Cannoli_copy_res_header(hash %res, str $name, scalar $value) void {
+func Cannoli_copy_res_header(scalar $res, str $name, scalar $value) void {
     if (defined($value) && ref($value) eq "ARRAY") {
-        Cannoli::Response::remove_header(%res, $name);
+        Cannoli::Response::remove_header($res, $name);
         foreach my scalar $v (@{$value}) {
-            Cannoli::Response::add_header(%res, $name, "" . $v);
+            Cannoli::Response::add_header($res, $name, "" . $v);
         }
         return;
     }
-    Cannoli::Response::header(%res, $name, defined($value) ? ("" . $value) : "");
+    Cannoli::Response::header($res, $name, defined($value) ? ("" . $value) : "");
 }
 
 # end package Cannoli
@@ -1120,8 +1120,8 @@ func Cannoli_hex_to_int(str $hex) int {
 }
 
 # Create Cannoli object from request hash (convenience function)
-func Cannoli_from_request(hash %req) scalar {
-    return Cannoli_new(%req);
+func Cannoli_from_request(scalar $req) scalar {
+    return Cannoli_new($req);
 }
 
 # Simple JSON encoder

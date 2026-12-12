@@ -166,7 +166,7 @@ func Cannoli_CGI_run(scalar $server_ref, int $max_body) int {
     if ($content_len > $max_body) {
         %res = Cannoli::Response::payload_too_large($max_body);
     } else {
-        Cannoli::FastCGI::request_body(%req, ::read_stdin($content_len));
+        Cannoli::FastCGI::request_body(\%req, ::read_stdin($content_len));
         try {
             my scalar $d = Cannoli::Server::dispatch($server_ref, \%req);
             %res = %{$d->{"res"}};
@@ -180,10 +180,10 @@ func Cannoli_CGI_run(scalar $server_ref, int $max_body) int {
 
     if ($res{"sent"} != 1) {
         if ($req{"method"} eq "HEAD") { $res{"body"} = ""; }
-        Cannoli::Server::finish_headers($server_ref, %res, $request_id);
+        Cannoli::Server::finish_headers($server_ref, \%res, $request_id);
         if (exists(%res, "_file") && $req{"method"} ne "HEAD") {
             # a file the server would stream: headers, then the bytes
-            ::write(::head(Cannoli::Response::build(%res)));
+            ::write(::head(Cannoli::Response::build(\%res)));
             my int $off = $res{"_file_offset"};
             my int $left = $res{"_file_length"};
             while ($left > 0) {
@@ -194,12 +194,12 @@ func Cannoli_CGI_run(scalar $server_ref, int $max_body) int {
                 $left = $left - $got;
             }
         } else {
-            ::write(::head(Cannoli::Response::build(%res)));
+            ::write(::head(Cannoli::Response::build(\%res)));
         }
     }
 
     my int $elapsed = core::mono_ms() - $t0;
-    Cannoli::Log::request_timed(%req, %res, $elapsed);
+    Cannoli::Log::request_timed(\%req, \%res, $elapsed);
     if (defined($after) && defined($c)) {
         try { Cannoli::Server::lib_after($after, $c, $elapsed); } catch ($ae) { Cannoli::Log::error("cannoli_after_request: " . $ae); }
     }

@@ -77,8 +77,8 @@ func Cannoli_Response_new() hash {
 }
 
 # Set status code
-func Cannoli_Response_status(hash %res, int $code) void {
-    $res{"status"} = $code;
+func Cannoli_Response_status(scalar $res, int $code) void {
+    $res->{"status"} = $code;
 }
 
 # Validate HTTP header names before they reach the wire.  RFC token chars are
@@ -107,17 +107,17 @@ func Cannoli_Response_find_header_key(scalar $headers, str $name) str {
 }
 
 # Set a header
-func Cannoli_Response_header(hash %res, str $name, str $value) void {
+func Cannoli_Response_header(scalar $res, str $name, str $value) void {
     if (::valid_header_name($name) == 0 || ::valid_header_value($value) == 0) {
         return;
     }
 
     # Classic handlers may return bare {status, body} hashes with no
     # headers hash — create it instead of storing into undef.
-    if (!defined($res{"headers"})) {
-        $res{"headers"} = {};
+    if (!defined($res->{"headers"})) {
+        $res->{"headers"} = {};
     }
-    my scalar $headers = $res{"headers"};
+    my scalar $headers = $res->{"headers"};
     my str $existing = ::find_header_key($headers, $name);
     if (length($existing) > 0 && $existing ne $name) {
         delete($headers->{$existing});
@@ -126,29 +126,29 @@ func Cannoli_Response_header(hash %res, str $name, str $value) void {
 }
 
 # Set content type
-func Cannoli_Response_content_type(hash %res, str $type) void {
-    ::header(%res, "Content-Type", $type);
+func Cannoli_Response_content_type(scalar $res, str $type) void {
+    ::header($res, "Content-Type", $type);
 }
 
 # Set body content
-func Cannoli_Response_body(hash %res, str $content) void {
-    $res{"body"} = $content;
+func Cannoli_Response_body(scalar $res, str $content) void {
+    $res->{"body"} = $content;
 }
 
 # Append to body
-func Cannoli_Response_write(hash %res, str $content) void {
-    $res{"body"} = $res{"body"} . $content;
+func Cannoli_Response_write(scalar $res, str $content) void {
+    $res->{"body"} = $res->{"body"} . $content;
 }
 
 # Build the complete HTTP response string
-func Cannoli_Response_build(hash %res) str {
-    my int $status_code = $res{"status"};
+func Cannoli_Response_build(scalar $res) str {
+    my int $status_code = $res->{"status"};
     my str $status_msg = ::status_message($status_code);
-    my str $body_content = defined($res{"body"}) ? ("" . $res{"body"}) : "";
-    if (!defined($res{"headers"})) {
-        $res{"headers"} = {};
+    my str $body_content = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
+    if (!defined($res->{"headers"})) {
+        $res->{"headers"} = {};
     }
-    my scalar $headers = $res{"headers"};
+    my scalar $headers = $res->{"headers"};
 
     # RFC 9110: 1xx, 204, and 304 responses MUST NOT include a message body
     if (($status_code >= 100 && $status_code < 200) || $status_code == 204 || $status_code == 304) {
@@ -157,8 +157,8 @@ func Cannoli_Response_build(hash %res) str {
 
     # Bare responses carry the MIME type as a content_type key
     # (e.g. the static file server) rather than a header.
-    if (defined($res{"content_type"}) && length(::find_header_key($headers, "Content-Type")) == 0) {
-        $headers->{"Content-Type"} = $res{"content_type"};
+    if (defined($res->{"content_type"}) && length(::find_header_key($headers, "Content-Type")) == 0) {
+        $headers->{"Content-Type"} = $res->{"content_type"};
     }
 
     # Preserve an explicit representation length (notably for HEAD and range
@@ -217,14 +217,14 @@ func Cannoli_Response_header_lines(str $name, scalar $value, int $unused) str {
 }
 
 # Append a value to a header instead of replacing it (Set-Cookie).
-func Cannoli_Response_add_header(hash %res, str $name, str $value) void {
+func Cannoli_Response_add_header(scalar $res, str $name, str $value) void {
     if (::valid_header_name($name) == 0 || ::valid_header_value($value) == 0) {
         return;
     }
-    if (!defined($res{"headers"})) {
-        $res{"headers"} = {};
+    if (!defined($res->{"headers"})) {
+        $res->{"headers"} = {};
     }
-    my scalar $headers = $res{"headers"};
+    my scalar $headers = $res->{"headers"};
     my str $existing = ::find_header_key($headers, $name);
     if (length($existing) == 0) {
         $headers->{$name} = $value;
@@ -239,14 +239,14 @@ func Cannoli_Response_add_header(hash %res, str $name, str $value) void {
 }
 
 # Send response to a file descriptor
-func Cannoli_Response_send_to(hash %res, int $fd) int {
-    if ($res{"sent"} == 1) {
+func Cannoli_Response_send_to(scalar $res, int $fd) int {
+    if ($res->{"sent"} == 1) {
         return 0;
     }
 
-    my str $data = ::build(%res);
+    my str $data = ::build($res);
     my int $written = core::write_fd($fd, $data);
-    $res{"sent"} = 1;
+    $res->{"sent"} = 1;
 
     return $written;
 }
@@ -254,27 +254,27 @@ func Cannoli_Response_send_to(hash %res, int $fd) int {
 # Convenience: Create and return a simple text response
 func Cannoli_Response_text(int $status, str $content) hash {
     my hash %res = ::new();
-    ::status(%res, $status);
-    ::content_type(%res, "text/plain; charset=utf-8");
-    ::body(%res, $content);
+    ::status(\%res, $status);
+    ::content_type(\%res, "text/plain; charset=utf-8");
+    ::body(\%res, $content);
     return %res;
 }
 
 # Convenience: Create and return an HTML response
 func Cannoli_Response_html(int $status, str $content) hash {
     my hash %res = ::new();
-    ::status(%res, $status);
-    ::content_type(%res, "text/html; charset=utf-8");
-    ::body(%res, $content);
+    ::status(\%res, $status);
+    ::content_type(\%res, "text/html; charset=utf-8");
+    ::body(\%res, $content);
     return %res;
 }
 
 # Convenience: Create and return a JSON response
 func Cannoli_Response_json(int $status, str $content) hash {
     my hash %res = ::new();
-    ::status(%res, $status);
-    ::content_type(%res, "application/json");
-    ::body(%res, $content);
+    ::status(\%res, $status);
+    ::content_type(\%res, "application/json");
+    ::body(\%res, $content);
     return %res;
 }
 
@@ -289,13 +289,13 @@ func Cannoli_Response_redirect(str $url, int $permanent) hash {
     my hash %res = ::new();
 
     if ($permanent == 1) {
-        ::status(%res, 301);
+        ::status(\%res, 301);
     } else {
-        ::status(%res, 302);
+        ::status(\%res, 302);
     }
 
-    ::header(%res, "Location", $url);
-    ::body(%res, "");
+    ::header(\%res, "Location", $url);
+    ::body(\%res, "");
     return %res;
 }
 
@@ -359,7 +359,7 @@ func Cannoli_Response_not_found() hash {
 # Method not allowed (405)
 func Cannoli_Response_method_not_allowed(str $allowed) hash {
     my hash %res = ::error_page(405, "Method not allowed.");
-    ::header(%res, "Allow", $allowed);
+    ::header(\%res, "Allow", $allowed);
     return %res;
 }
 
@@ -381,24 +381,24 @@ func Cannoli_Response_header_too_large(int $max_size) hash {
 }
 
 # Set multiple headers from a hash
-func Cannoli_Response_headers(hash %res, hash %hdrs) void {
+func Cannoli_Response_headers(scalar $res, hash %hdrs) void {
     my array @names = keys(%hdrs);
     my int $i = 0;
     while ($i < scalar(@names)) {
         my str $name = $names[$i];
-        ::header(%res, $name, $hdrs{$name});
+        ::header($res, $name, $hdrs{$name});
         $i = $i + 1;
     }
 }
 
 # Get all response headers as a hash reference
-func Cannoli_Response_get_headers(hash %res) scalar {
-    return $res{"headers"};
+func Cannoli_Response_get_headers(scalar $res) scalar {
+    return $res->{"headers"};
 }
 
 # Check if a response header is set (case-insensitive)
-func Cannoli_Response_has_header(hash %res, str $name) int {
-    my scalar $headers = $res{"headers"};
+func Cannoli_Response_has_header(scalar $res, str $name) int {
+    my scalar $headers = $res->{"headers"};
     if (!defined($headers)) { return 0; }
     my str $k = ::find_header_key($headers, $name);
     if (length($k) == 0) { return 0; }
@@ -408,8 +408,8 @@ func Cannoli_Response_has_header(hash %res, str $name) int {
 }
 
 # Get a response header value (case-insensitive)
-func Cannoli_Response_get_header(hash %res, str $name) str {
-    my scalar $headers = $res{"headers"};
+func Cannoli_Response_get_header(scalar $res, str $name) str {
+    my scalar $headers = $res->{"headers"};
     if (!defined($headers)) { return ""; }
     my str $k = ::find_header_key($headers, $name);
     if (length($k) > 0 && defined($headers->{$k})) {
@@ -421,8 +421,8 @@ func Cannoli_Response_get_header(hash %res, str $name) str {
 }
 
 # Remove a response header (case-insensitive)
-func Cannoli_Response_remove_header(hash %res, str $name) void {
-    my scalar $headers = $res{"headers"};
+func Cannoli_Response_remove_header(scalar $res, str $name) void {
+    my scalar $headers = $res->{"headers"};
     if (!defined($headers)) { return; }
     my str $k = ::find_header_key($headers, $name);
     if (length($k) > 0) {
@@ -433,47 +433,47 @@ func Cannoli_Response_remove_header(hash %res, str $name) void {
 # Convenience: Text response with custom headers
 func Cannoli_Response_text_with_headers(int $status, str $content, hash %hdrs) hash {
     my hash %res = ::text($status, $content);
-    ::headers(%res, %hdrs);
+    ::headers(\%res, %hdrs);
     return %res;
 }
 
 # Convenience: HTML response with custom headers
 func Cannoli_Response_html_with_headers(int $status, str $content, hash %hdrs) hash {
     my hash %res = ::html($status, $content);
-    ::headers(%res, %hdrs);
+    ::headers(\%res, %hdrs);
     return %res;
 }
 
 # Convenience: JSON response with custom headers
 func Cannoli_Response_json_with_headers(int $status, str $content, hash %hdrs) hash {
     my hash %res = ::json($status, $content);
-    ::headers(%res, %hdrs);
+    ::headers(\%res, %hdrs);
     return %res;
 }
 
 # Set Cache-Control header
-func Cannoli_Response_cache(hash %res, int $max_age) void {
+func Cannoli_Response_cache(scalar $res, int $max_age) void {
     if ($max_age <= 0) {
-        ::header(%res, "Cache-Control", "no-cache, no-store, must-revalidate");
-        ::header(%res, "Pragma", "no-cache");
-        ::header(%res, "Expires", "0");
+        ::header($res, "Cache-Control", "no-cache, no-store, must-revalidate");
+        ::header($res, "Pragma", "no-cache");
+        ::header($res, "Expires", "0");
     } else {
-        ::header(%res, "Cache-Control", "public, max-age=" . $max_age);
+        ::header($res, "Cache-Control", "public, max-age=" . $max_age);
     }
 }
 
 # Set CORS headers for cross-origin requests
-func Cannoli_Response_cors(hash %res, str $origin) void {
+func Cannoli_Response_cors(scalar $res, str $origin) void {
     if (length($origin) == 0) {
         $origin = "*";
     }
-    ::header(%res, "Access-Control-Allow-Origin", $origin);
-    ::header(%res, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    ::header(%res, "Access-Control-Allow-Headers", "Content-Type, Authorization");
+    ::header($res, "Access-Control-Allow-Origin", $origin);
+    ::header($res, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    ::header($res, "Access-Control-Allow-Headers", "Content-Type, Authorization");
 }
 
 # Set cookie header
-func Cannoli_Response_set_cookie(hash %res, str $name, str $value, str $options) void {
+func Cannoli_Response_set_cookie(scalar $res, str $name, str $value, str $options) void {
     # ';' or ',' in the name/value would inject attributes or cookies
     if (::valid_header_name($name) == 0 || index($name, "=") >= 0 || $value =~ /[;,\x00-\x1f\x7f]/) {
         return;
@@ -483,7 +483,7 @@ func Cannoli_Response_set_cookie(hash %res, str $name, str $value, str $options)
         $cookie = $cookie . "; " . $options;
     }
     # several cookies per response: append rather than replace
-    ::add_header(%res, "Set-Cookie", $cookie);
+    ::add_header($res, "Set-Cookie", $cookie);
 }
 
 # ============================================================
@@ -524,10 +524,10 @@ func Cannoli_Response_to_hex(int $value) str {
 
 # Build only the HTTP Cannoli::Response::headers(status line + headers + blank line)
 # Used for chunked responses where body is sent separately
-func Cannoli_Response_build_headers(hash %res) str {
-    my int $status_code = $res{"status"};
+func Cannoli_Response_build_headers(scalar $res) str {
+    my int $status_code = $res->{"status"};
     my str $status_msg = ::status_message($status_code);
-    my scalar $headers = $res{"headers"};
+    my scalar $headers = $res->{"headers"};
 
     # Build status line
     my str $response = "HTTP/1.1 " . $status_code . " " . $status_msg . "\r\n";
@@ -553,36 +553,36 @@ func Cannoli_Response_build_headers(hash %res) str {
 # Initialize chunked response and send headers
 # Sets Transfer-Encoding: chunked and sends headers immediately
 # Returns the modified response hash
-func Cannoli_Response_chunked_start(hash %res, int $fd) hash {
+func Cannoli_Response_chunked_start(scalar $res, int $fd) hash {
     # Set chunked encoding header
-    ::header(%res, "Transfer-Encoding", "chunked");
+    ::header($res, "Transfer-Encoding", "chunked");
 
     # Remove Content-Length if set (not allowed with chunked)
-    ::remove_header(%res, "Content-Length");
+    ::remove_header($res, "Content-Length");
 
     # Store the fd for later chunk writes
-    $res{"_fd"} = $fd;
-    $res{"_chunked"} = 1;
+    $res->{"_fd"} = $fd;
+    $res->{"_chunked"} = 1;
 
     # Send headers immediately
-    my str $headers = ::build_headers(%res);
+    my str $headers = ::build_headers($res);
     core::write_fd($fd, $headers);
 
-    $res{"sent"} = 1;  # Mark as sent (headers sent)
+    $res->{"sent"} = 1;  # Mark as sent (headers sent)
 
-    return %res;
+    return %{$res};
 }
 
 # Send a data chunk
 # Format: hex_size\r\n data\r\n
 # Returns bytes written
-func Cannoli_Response_send_chunk(hash %res, str $data) int {
+func Cannoli_Response_send_chunk(scalar $res, str $data) int {
     my int $byte_len = core::byte_length($data);
     if ($byte_len == 0) {
         return 0;  # Skip empty chunks
     }
 
-    my int $fd = $res{"_fd"};
+    my int $fd = $res->{"_fd"};
     if ($fd <= 0) {
         return -1;  # No fd set
     }
@@ -597,8 +597,8 @@ func Cannoli_Response_send_chunk(hash %res, str $data) int {
 # Send the final (terminating) chunk
 # Format: 0\r\n\r\n
 # Returns bytes written
-func Cannoli_Response_end_chunked(hash %res) int {
-    my int $fd = $res{"_fd"};
+func Cannoli_Response_end_chunked(scalar $res) int {
+    my int $fd = $res->{"_fd"};
     if ($fd <= 0) {
         return -1;
     }
@@ -631,9 +631,9 @@ func Cannoli_Response_sent(int $status = 200) hash {
 }
 
 # Check if response is chunked
-func Cannoli_Response_is_chunked(hash %res) int {
-    if (exists(%res, "_chunked")) {
-        return $res{"_chunked"};
+func Cannoli_Response_is_chunked(scalar $res) int {
+    if (exists(%{$res}, "_chunked")) {
+        return $res->{"_chunked"};
     }
     return 0;
 }
@@ -644,8 +644,8 @@ func Cannoli_Response_is_chunked(hash %res) int {
 
 # Compress response body using gzip
 # Returns 1 if compressed, 0 if not
-func Cannoli_Response_compress_gzip(hash %res) int {
-    my str $body = $res{"body"};
+func Cannoli_Response_compress_gzip(scalar $res) int {
+    my str $body = $res->{"body"};
 
     # Don't compress if body is empty or too small
     if (core::byte_length($body) < 1024) {
@@ -653,12 +653,12 @@ func Cannoli_Response_compress_gzip(hash %res) int {
     }
 
     # Don't compress if already compressed
-    if (::has_header(%res, "Content-Encoding")) {
+    if (::has_header($res, "Content-Encoding")) {
         return 0;
     }
 
     # Check content type - only compress text-based
-    my str $content_type = ::get_header(%res, "Content-Type");
+    my str $content_type = ::get_header($res, "Content-Type");
     if (compress::should_compress($content_type, $body) == 0) {
         return 0;
     }
@@ -668,10 +668,10 @@ func Cannoli_Response_compress_gzip(hash %res) int {
 
     # Only use compressed if it's actually smaller
     if (core::byte_length($compressed) < core::byte_length($body)) {
-        $res{"body"} = $compressed;
-        ::remove_header(%res, "Content-Length");
-        ::header(%res, "Content-Encoding", "gzip");
-        ::header(%res, "Vary", "Accept-Encoding");
+        $res->{"body"} = $compressed;
+        ::remove_header($res, "Content-Length");
+        ::header($res, "Content-Encoding", "gzip");
+        ::header($res, "Vary", "Accept-Encoding");
         return 1;
     }
 
@@ -679,35 +679,35 @@ func Cannoli_Response_compress_gzip(hash %res) int {
 }
 
 # Compress response if client accepts gzip encoding
-func Cannoli_Response_auto_compress(hash %res, str $accept_encoding) int {
+func Cannoli_Response_auto_compress(scalar $res, str $accept_encoding) int {
     # brotli first when available and accepted, then gzip
     if (compress::have_brotli() == 1 && Cannoli::Static::accepts_encoding($accept_encoding, "br") == 1) {
-        my int $r = ::compress_brotli(%res);
+        my int $r = ::compress_brotli($res);
         if ($r == 1) { return 1; }
     }
     if (index($accept_encoding, "gzip") < 0) {
         return 0;
     }
 
-    return ::compress_gzip(%res);
+    return ::compress_gzip($res);
 }
 
-func Cannoli_Response_compress_brotli(hash %res) int {
-    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
-    if (core::byte_length($body) < 1024 || ::has_header(%res, "Content-Encoding")) { return 0; }
-    if (compress::should_compress(::get_header(%res, "Content-Type"), $body) == 0) { return 0; }
+func Cannoli_Response_compress_brotli(scalar $res) int {
+    my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
+    if (core::byte_length($body) < 1024 || ::has_header($res, "Content-Encoding")) { return 0; }
+    if (compress::should_compress(::get_header($res, "Content-Type"), $body) == 0) { return 0; }
     my str $c = compress::brotli($body);
     if (core::byte_length($c) == 0 || core::byte_length($c) >= core::byte_length($body)) { return 0; }
-    $res{"body"} = $c;
-    ::header(%res, "Content-Encoding", "br");
-    ::header(%res, "Content-Length", "" . core::byte_length($c));
-    ::header(%res, "Vary", "Accept-Encoding");
+    $res->{"body"} = $c;
+    ::header($res, "Content-Encoding", "br");
+    ::header($res, "Content-Length", "" . core::byte_length($c));
+    ::header($res, "Vary", "Accept-Encoding");
     return 1;
 }
 
 # Check if response is compressed
-func Cannoli_Response_is_compressed(hash %res) int {
-    my str $encoding = ::get_header(%res, "Content-Encoding");
+func Cannoli_Response_is_compressed(scalar $res) int {
+    my str $encoding = ::get_header($res, "Content-Encoding");
     if (length($encoding) > 0) {
         return 1;
     }

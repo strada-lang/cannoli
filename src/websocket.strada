@@ -27,14 +27,14 @@ func Cannoli_WebSocket_guid() str {
 }
 
 # Check if request looks like a WebSocket upgrade
-func Cannoli_WebSocket_is_upgrade_request(hash %req) int {
-    my str $method = $req{"method"};
+func Cannoli_WebSocket_is_upgrade_request(scalar $req) int {
+    my str $method = $req->{"method"};
     if ($method ne "GET") {
         return 0;
     }
 
-    my str $upgrade = lc(Cannoli::Request::get_header(%req, "Upgrade"));
-    my str $connection = lc(Cannoli::Request::get_header(%req, "Connection"));
+    my str $upgrade = lc(Cannoli::Request::get_header($req, "Upgrade"));
+    my str $connection = lc(Cannoli::Request::get_header($req, "Connection"));
 
     if ($upgrade ne "websocket") {
         return 0;
@@ -138,11 +138,11 @@ func Cannoli_WebSocket_origin_allowed(str $origin, str $host, str $allowed) int 
 }
 
 # Create a WebSocket connection from a request hash
-func Cannoli_WebSocket_from_request(hash %req) scalar {
+func Cannoli_WebSocket_from_request(scalar $req) scalar {
     my hash %ws = ();
 
     # bytes the client sent right after the upgrade request
-    $ws{"_buffer"} = exists(%req, "_conn_buffer") ? $req{"_conn_buffer"} : "";
+    $ws{"_buffer"} = exists(%{$req}, "_conn_buffer") ? $req->{"_conn_buffer"} : "";
     $ws{"_ssl"} = 0;
     $ws{"_client"} = undef;
     $ws{"closed"} = 0;
@@ -150,30 +150,30 @@ func Cannoli_WebSocket_from_request(hash %req) scalar {
     $ws{"max_message"} = 1048576;
     $ws{"close_code"} = 0;
 
-    if (exists(%req, "_ssl") && $req{"_ssl"} == 1) {
+    if (exists(%{$req}, "_ssl") && $req->{"_ssl"} == 1) {
         $ws{"_ssl"} = 1;
-        $ws{"_ssl_conn"} = $req{"_ssl_conn"};
-        $ws{"_ssl_fd"} = $req{"_ssl_fd"};
+        $ws{"_ssl_conn"} = $req->{"_ssl_conn"};
+        $ws{"_ssl_fd"} = $req->{"_ssl_fd"};
     } else {
-        $ws{"_client"} = $req{"_client"};
-        $ws{"_fd"} = $req{"_fd"};
+        $ws{"_client"} = $req->{"_client"};
+        $ws{"_fd"} = $req->{"_fd"};
     }
 
     return \%ws;
 }
 
 # Perform WebSocket handshake and return ws handle (undef on failure)
-func Cannoli_WebSocket_accept(hash %req, str $protocol = "") scalar {
-    if (::is_upgrade_request(%req) == 0) {
+func Cannoli_WebSocket_accept(scalar $req, str $protocol = "") scalar {
+    if (::is_upgrade_request($req) == 0) {
         return undef;
     }
 
-    my str $version = Cannoli::Request::get_header(%req, "Sec-WebSocket-Version");
+    my str $version = Cannoli::Request::get_header($req, "Sec-WebSocket-Version");
     if ($version ne "13") {
         return undef;
     }
 
-    my str $key = trim(Cannoli::Request::get_header(%req, "Sec-WebSocket-Key"));
+    my str $key = trim(Cannoli::Request::get_header($req, "Sec-WebSocket-Key"));
     # 16 random bytes, base64: 24 characters ending in "=="
     if (length($key) != 24 || $key !~ /^[A-Za-z0-9+\/]{22}==$/) {
         return undef;
@@ -194,12 +194,12 @@ func Cannoli_WebSocket_accept(hash %req, str $protocol = "") scalar {
 
     $resp = $resp . "\r\n";
 
-    my int $written = ::write_response(%req, $resp);
+    my int $written = ::write_response($req, $resp);
     if ($written <= 0) {
         return undef;
     }
 
-    return ::from_request(%req);
+    return ::from_request($req);
 }
 
 # Send a text message (opcode 1)
@@ -453,11 +453,11 @@ func Cannoli_WebSocket_close_socket(scalar $ws) void {
     }
 }
 
-func Cannoli_WebSocket_write_response(hash %req, str $data) int {
-    if (exists(%req, "_ssl") && $req{"_ssl"} == 1) {
-        return Cannoli::TLS::write_all($req{"_ssl_conn"}, $data);
+func Cannoli_WebSocket_write_response(scalar $req, str $data) int {
+    if (exists(%{$req}, "_ssl") && $req->{"_ssl"} == 1) {
+        return Cannoli::TLS::write_all($req->{"_ssl_conn"}, $data);
     }
-    return Async::Task::send($req{"_client"}, $data);
+    return Async::Task::send($req->{"_client"}, $data);
 }
 
 # Read up to $len bytes, waiting as long as it takes (WebSockets idle).

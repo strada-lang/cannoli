@@ -204,7 +204,7 @@ func Cannoli_Main_handle_user(hash %req) hash {
 }
 
 func Cannoli_Main_handle_echo(hash %req) hash {
-    my str $message = Cannoli::Request::get_param(%req, "message");
+    my str $message = Cannoli::Request::get_param(\%req, "message");
 
     if (length($message) == 0) {
         $message = "(no message provided)";
@@ -233,22 +233,22 @@ func Cannoli_Main_handle_headers(hash %req) hash {
     $html = $html . "<h2>Your Request Headers</h2>\n<table>\n";
     $html = $html . "<tr><th>Header</th><th>Value</th></tr>\n";
 
-    my array @names = Cannoli::Request::header_names(%req);
+    my array @names = Cannoli::Request::header_names(\%req);
     my int $i = 0;
     while ($i < scalar(@names)) {
         my str $name = $names[$i];
-        my str $value = Cannoli::Request::get_header(%req, $name);
+        my str $value = Cannoli::Request::get_header(\%req, $name);
         $html = $html . "<tr><td>" . $name . "</td><td>" . Cannoli::Response::html_escape($value) . "</td></tr>\n";
         $i = $i + 1;
     }
     $html = $html . "</table>\n";
 
     # Show cookies if present
-    my str $cookie_header = Cannoli::Request::get_header(%req, "Cookie");
+    my str $cookie_header = Cannoli::Request::get_header(\%req, "Cookie");
     if (length($cookie_header) > 0) {
         $html = $html . "<h2>Cookies</h2>\n<table>\n";
         $html = $html . "<tr><th>Name</th><th>Value</th></tr>\n";
-        my hash %cookies = Cannoli::Request::cookies(%req);
+        my hash %cookies = Cannoli::Request::cookies(\%req);
         my array @cookie_names = keys(%cookies);
         my int $j = 0;
         while ($j < scalar(@cookie_names)) {
@@ -262,10 +262,10 @@ func Cannoli_Main_handle_headers(hash %req) hash {
     # Show convenience function results
     $html = $html . "<h2>Convenience Functions</h2>\n<table>\n";
     $html = $html . "<tr><th>Function</th><th>Result</th></tr>\n";
-    $html = $html . "<tr><td>Cannoli::Request::user_agent()</td><td>" . Cannoli::Response::html_escape(Cannoli::Request::user_agent(%req)) . "</td></tr>\n";
-    $html = $html . "<tr><td>Cannoli::Request::host()</td><td>" . Cannoli::Request::host(%req) . "</td></tr>\n";
-    $html = $html . "<tr><td>Cannoli::Request::accepts_json()</td><td>" . Cannoli::Request::accepts_json(%req) . "</td></tr>\n";
-    $html = $html . "<tr><td>Cannoli::Request::is_ajax()</td><td>" . Cannoli::Request::is_ajax(%req) . "</td></tr>\n";
+    $html = $html . "<tr><td>Cannoli::Request::user_agent()</td><td>" . Cannoli::Response::html_escape(Cannoli::Request::user_agent(\%req)) . "</td></tr>\n";
+    $html = $html . "<tr><td>Cannoli::Request::host()</td><td>" . Cannoli::Request::host(\%req) . "</td></tr>\n";
+    $html = $html . "<tr><td>Cannoli::Request::accepts_json()</td><td>" . Cannoli::Request::accepts_json(\%req) . "</td></tr>\n";
+    $html = $html . "<tr><td>Cannoli::Request::is_ajax()</td><td>" . Cannoli::Request::is_ajax(\%req) . "</td></tr>\n";
     $html = $html . "</table>\n";
 
     $html = $html . "<p><em>Check response headers in your browser's dev tools (F12 > Network)</em></p>\n";
@@ -274,9 +274,9 @@ func Cannoli_Main_handle_headers(hash %req) hash {
     my hash %res = Cannoli::Response::html(200, $html);
 
     # Set custom response headers
-    Cannoli::Response::header(%res, "X-Custom-Header", "Hello from Cannoli!");
-    Cannoli::Response::header(%res, "X-Powered-By", "Strada");
-    Cannoli::Response::set_cookie(%res, "cannoli_demo", "visited", "Path=/; Max-Age=3600");
+    Cannoli::Response::header(\%res, "X-Custom-Header", "Hello from Cannoli!");
+    Cannoli::Response::header(\%res, "X-Powered-By", "Strada");
+    Cannoli::Response::set_cookie(\%res, "cannoli_demo", "visited", "Path=/; Max-Age=3600");
 
     return %res;
 }
@@ -540,7 +540,7 @@ func Cannoli_Main_main(int $argc, array @argv) int {
     if (length($config_file) > 0 && !core::is_file($config_file)) {
         push(@{$config_errors}, "configuration file does not exist: " . $config_file);
     } else {
-        $config_errors = Cannoli::Config::validate(%config);
+        $config_errors = Cannoli::Config::validate(\%config);
     }
     if (scalar(@{$config_errors}) > 0) {
         say(STDERR, "Cannoli configuration is invalid:");
@@ -568,11 +568,11 @@ func Cannoli_Main_main(int $argc, array @argv) int {
         # Configure static file serving
         $g_static_server = Cannoli::Static::new();
         $g_static_server->{"document_root"} = $static_root;
-        $g_static_server->{"cache_max_age"} = Cannoli::Config::get_int(%config, "static.cache_max_age", 0);
-        $g_static_server->{"gzip"} = Cannoli::Config::get_bool(%config, "static.gzip", 1);
-        $g_static_server->{"precompressed"} = Cannoli::Config::get_bool(%config, "static.precompressed", 1);
+        $g_static_server->{"cache_max_age"} = Cannoli::Config::get_int(\%config, "static.cache_max_age", 0);
+        $g_static_server->{"gzip"} = Cannoli::Config::get_bool(\%config, "static.gzip", 1);
+        $g_static_server->{"precompressed"} = Cannoli::Config::get_bool(\%config, "static.precompressed", 1);
 
-        if (Cannoli::Config::get_bool(%config, "static.listing", 0) == 1) {
+        if (Cannoli::Config::get_bool(\%config, "static.listing", 0) == 1) {
             $g_static_server->{"directory_listing"} = 1;
         }
 

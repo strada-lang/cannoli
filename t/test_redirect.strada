@@ -11,7 +11,7 @@ func mk() scalar {
     $req{"path"} = "/login";
     $req{"headers"} = {};
     $req{"params"} = {};
-    return Cannoli::new(%req);
+    return Cannoli::new(\%req);
 }
 
 func check_redirect(int $code, int $want) int {
@@ -25,15 +25,15 @@ func check_redirect(int $code, int $want) int {
         say("  FAIL: redirect(" . $code . ") status " . $res{"status"} . ", want " . $want);
         $bad = 1;
     }
-    if (Cannoli::Response::get_header(%res, "Location") ne "/next") {
-        say("  FAIL: redirect(" . $code . ") Location [" . Cannoli::Response::get_header(%res, "Location") . "]");
+    if (Cannoli::Response::get_header(\%res, "Location") ne "/next") {
+        say("  FAIL: redirect(" . $code . ") Location [" . Cannoli::Response::get_header(\%res, "Location") . "]");
         $bad = 1;
     }
-    if (index(Cannoli::Response::get_header(%res, "Set-Cookie"), "sid=abc123") != 0) {
+    if (index(Cannoli::Response::get_header(\%res, "Set-Cookie"), "sid=abc123") != 0) {
         say("  FAIL: redirect(" . $code . ") dropped Set-Cookie");
         $bad = 1;
     }
-    if (Cannoli::Response::get_header(%res, "X-Trace") ne "t-" . $code) {
+    if (Cannoli::Response::get_header(\%res, "X-Trace") ne "t-" . $code) {
         say("  FAIL: redirect(" . $code . ") dropped custom header");
         $bad = 1;
     }

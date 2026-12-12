@@ -118,11 +118,11 @@ func main() int {
 
         # 6. cookies, query strings, header values in responses
         my hash %req = Cannoli::Request::parse("GET /?" . mutate("a=1&b=%41&c") . " HTTP/1.1\r\nHost: x\r\nCookie: " . mutate("a=1; b=2") . "\r\n\r\n");
-        Cannoli::Request::cookies(%req);
+        Cannoli::Request::cookies(\%req);
         my hash %res = Cannoli::Response::text(200, "x");
-        Cannoli::Response::header(%res, "X-T", mutate("value"));
-        Cannoli::Response::set_cookie(%res, "n", mutate("v"), "");
-        my str $wire = Cannoli::Response::build(%res);
+        Cannoli::Response::header(\%res, "X-T", mutate("value"));
+        Cannoli::Response::set_cookie(\%res, "n", mutate("v"), "");
+        my str $wire = Cannoli::Response::build(\%res);
         my str $head_part = core::byte_substr($wire, 0, index($wire, "\r\n\r\n"));
         if (index($head_part, "\n") >= 0 && index(join("", split("\r\n", $head_part)), "\n") >= 0) {
             fail_case("bare LF in a response header block", $wire);

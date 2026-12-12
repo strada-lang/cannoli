@@ -65,13 +65,13 @@ func test_parse_query_string() int {
         return 1;
     }
 
-    my str $q = Cannoli::Request::get_param(%req, "q");
+    my str $q = Cannoli::Request::get_param(\%req, "q");
     if ($q ne "hello") {
         say("  FAIL: param q should be 'hello', got '" . $q . "'");
         return 1;
     }
 
-    my str $page = Cannoli::Request::get_param(%req, "page");
+    my str $page = Cannoli::Request::get_param(\%req, "page");
     if ($page ne "1") {
         say("  FAIL: param page should be '1', got '" . $page . "'");
         return 1;
@@ -92,20 +92,20 @@ func test_parse_headers() int {
 
     my hash %req = Cannoli::Request::parse($raw);
 
-    my str $host = Cannoli::Request::get_header(%req, "Host");
+    my str $host = Cannoli::Request::get_header(\%req, "Host");
     if ($host ne "example.com") {
         say("  FAIL: Host header should be 'example.com', got '" . $host . "'");
         return 1;
     }
 
-    my str $ct = Cannoli::Request::get_header(%req, "Content-Type");
+    my str $ct = Cannoli::Request::get_header(\%req, "Content-Type");
     if ($ct ne "application/json") {
         say("  FAIL: Content-Type header mismatch");
         return 1;
     }
 
     # Test case-insensitivity
-    my str $ct2 = Cannoli::Request::get_header(%req, "content-type");
+    my str $ct2 = Cannoli::Request::get_header(\%req, "content-type");
     if ($ct2 ne "application/json") {
         say("  FAIL: Header lookup should be case-insensitive");
         return 1;
@@ -133,13 +133,13 @@ func test_parse_post_body() int {
         return 1;
     }
 
-    my str $name = Cannoli::Request::get_param(%req, "name");
+    my str $name = Cannoli::Request::get_param(\%req, "name");
     if ($name ne "John") {
         say("  FAIL: param name should be 'John', got '" . $name . "'");
         return 1;
     }
 
-    my str $email = Cannoli::Request::get_param(%req, "email");
+    my str $email = Cannoli::Request::get_param(\%req, "email");
     if ($email ne "john@example.com") {
         say("  FAIL: param email should be 'john@example.com'");
         return 1;
@@ -180,11 +180,11 @@ func test_is_methods() int {
     my str $get = "GET / HTTP/1.1\r\n\r\n";
     my hash %req_get = Cannoli::Request::parse($get);
 
-    if (Cannoli::Request::is_get(%req_get) != 1) {
+    if (Cannoli::Request::is_get(\%req_get) != 1) {
         say("  FAIL: is_get should return true for GET request");
         return 1;
     }
-    if (Cannoli::Request::is_post(%req_get) != 0) {
+    if (Cannoli::Request::is_post(\%req_get) != 0) {
         say("  FAIL: is_post should return false for GET request");
         return 1;
     }
@@ -192,7 +192,7 @@ func test_is_methods() int {
     my str $post = "POST / HTTP/1.1\r\n\r\n";
     my hash %req_post = Cannoli::Request::parse($post);
 
-    if (Cannoli::Request::is_post(%req_post) != 1) {
+    if (Cannoli::Request::is_post(\%req_post) != 1) {
         say("  FAIL: is_post should return true for POST request");
         return 1;
     }

@@ -354,6 +354,23 @@ ScriptAlias /app /usr/lib/cgi-bin/app.cgi      # needs mod_cgi or mod_cgid
 
 ## Creating Applications
 
+### Passing the request and response
+
+A handler receives the request as a hash and returns a response hash:
+`func handle(hash %req) hash { ... }`. Every Cannoli function that works on
+a request, a response or the configuration takes a **reference** to it, so
+write `\%req`, `\%res` and `\%config` when you call them:
+
+```strada
+my str $agent = Cannoli::Request::get_header(\%req, "User-Agent");
+Cannoli::Response::header(\%res, "X-Request-Id", "12345");
+```
+
+Passing the hash itself (`Cannoli::Response::header(%res, ...)`) is an error:
+Strada flattens a hash argument into its keys and values, as Perl does.
+(Before Strada's 2026-12-12 argument rules these functions took the hash
+itself.)
+
 ### Simple Application
 
 ```strada
@@ -386,7 +403,7 @@ func get_user(hash %req) hash {
 }
 
 func create_user(hash %req) hash {
-    my str $name = Cannoli::Request::get_param(%req, "name");
+    my str $name = Cannoli::Request::get_param(\%req, "name");
     return Cannoli::Response::json(201, "{\"created\":\"" . $name . "\"}");
 }
 
@@ -425,37 +442,37 @@ The request hash contains:
 
 ```strada
 # Get a specific header (case-insensitive)
-my str $ua = Cannoli::Request::get_header(%req, "User-Agent");
-my str $host = Cannoli::Request::get_header(%req, "Host");
-my str $auth = Cannoli::Request::get_header(%req, "Authorization");
+my str $ua = Cannoli::Request::get_header(\%req, "User-Agent");
+my str $host = Cannoli::Request::get_header(\%req, "Host");
+my str $auth = Cannoli::Request::get_header(\%req, "Authorization");
 
 # Check if header exists
-if (Cannoli::Request::has_header(%req, "X-Custom-Header")) {
+if (Cannoli::Request::has_header(\%req, "X-Custom-Header")) {
     # ...
 }
 
 # Get all headers as hash reference
-my scalar $headers = Cannoli::Request::headers(%req);
+my scalar $headers = Cannoli::Request::headers(\%req);
 
 # Get all header names as array
-my array @names = Cannoli::Request::header_names(%req);
+my array @names = Cannoli::Request::header_names(\%req);
 ```
 
 ### Convenience Header Functions
 
 ```strada
 # Common headers
-my str $ua = Cannoli::Request::user_agent(%req);     # User-Agent
-my str $host = Cannoli::Request::host(%req);         # Host
-my str $referer = Cannoli::Request::referer(%req);   # Referer
+my str $ua = Cannoli::Request::user_agent(\%req);     # User-Agent
+my str $host = Cannoli::Request::host(\%req);         # Host
+my str $referer = Cannoli::Request::referer(\%req);   # Referer
 
 # Content negotiation
-if (Cannoli::Request::accepts_json(%req)) {
+if (Cannoli::Request::accepts_json(\%req)) {
     return Cannoli::Response::json(200, $data);
 }
 
 # AJAX detection
-if (Cannoli::Request::is_ajax(%req)) {
+if (Cannoli::Request::is_ajax(\%req)) {
     # XMLHttpRequest
 }
 ```
@@ -464,11 +481,11 @@ if (Cannoli::Request::is_ajax(%req)) {
 
 ```strada
 # Get a specific cookie
-my str $session = Cannoli::Request::get_cookie(%req, "session");
-my str $user_id = Cannoli::Request::get_cookie(%req, "user_id");
+my str $session = Cannoli::Request::get_cookie(\%req, "session");
+my str $user_id = Cannoli::Request::get_cookie(\%req, "user_id");
 
 # Get all cookies as hash
-my hash %cookies = Cannoli::Request::cookies(%req);
+my hash %cookies = Cannoli::Request::cookies(\%req);
 my array @cookie_names = keys(%cookies);
 ```
 
@@ -495,14 +512,14 @@ func my_handler(hash %req) hash {
     my hash %res = Cannoli::Response::json(200, "{\"status\":\"ok\"}");
 
     # Set individual headers
-    Cannoli::Response::header(%res, "X-Custom-Header", "value");
-    Cannoli::Response::header(%res, "X-Request-Id", "12345");
+    Cannoli::Response::header(\%res, "X-Custom-Header", "value");
+    Cannoli::Response::header(\%res, "X-Request-Id", "12345");
 
     # Set multiple headers at once
     my hash %headers = ();
     $headers{"X-Powered-By"} = "Strada";
     $headers{"X-Version"} = "1.0";
-    Cannoli::Response::headers(%res, %headers);
+    Cannoli::Response::headers(\%res, %headers);
 
     return %res;
 }
@@ -512,17 +529,17 @@ func my_handler(hash %req) hash {
 
 ```strada
 # Caching
-Cannoli::Response::cache(%res, 3600);     # Cache for 1 hour
-Cannoli::Response::cache(%res, 0);        # Disable caching (no-cache)
+Cannoli::Response::cache(\%res, 3600);     # Cache for 1 hour
+Cannoli::Response::cache(\%res, 0);        # Disable caching (no-cache)
 
 # CORS (Cross-Origin Resource Sharing)
-Cannoli::Response::cors(%res, "*");                    # Allow all origins
-Cannoli::Response::cors(%res, "https://example.com"); # Specific origin
+Cannoli::Response::cors(\%res, "*");                    # Allow all origins
+Cannoli::Response::cors(\%res, "https://example.com"); # Specific origin
 
 # Cookies
-Cannoli::Response::set_cookie(%res, "session", "abc123", "Path=/; HttpOnly");
-Cannoli::Response::set_cookie(%res, "user", "john", "Path=/; Max-Age=3600");
-Cannoli::Response::set_cookie(%res, "pref", "dark", "Path=/; Secure; SameSite=Strict");
+Cannoli::Response::set_cookie(\%res, "session", "abc123", "Path=/; HttpOnly");
+Cannoli::Response::set_cookie(\%res, "user", "john", "Path=/; Max-Age=3600");
+Cannoli::Response::set_cookie(\%res, "pref", "dark", "Path=/; Secure; SameSite=Strict");
 ```
 
 ### Responses with Custom Headers
@@ -542,16 +559,16 @@ Cannoli::Response::json_with_headers(200, "{}", %custom_headers)
 
 ```strada
 # Check if header is set
-if (Cannoli::Response::has_header(%res, "X-Custom")) { ... }
+if (Cannoli::Response::has_header(\%res, "X-Custom")) { ... }
 
 # Get header value
-my str $value = Cannoli::Response::get_header(%res, "Content-Type");
+my str $value = Cannoli::Response::get_header(\%res, "Content-Type");
 
 # Get all headers
-my scalar $headers = Cannoli::Response::get_headers(%res);
+my scalar $headers = Cannoli::Response::get_headers(\%res);
 
 # Remove a header
-Cannoli::Response::remove_header(%res, "X-Unwanted");
+Cannoli::Response::remove_header(\%res, "X-Unwanted");
 ```
 
 ## WebSockets
@@ -585,7 +602,7 @@ direct `Cannoli::WebSocket::*` calls from a `.so` are not safe. Bytes a
 client sends right behind its upgrade request are delivered. Not supported:
 extensions such as permessage-deflate.
 
-For hash-based handlers, call `Cannoli::WebSocket::accept(%req)`, loop on
+For hash-based handlers, call `Cannoli::WebSocket::accept(\%req)`, loop on
 `Cannoli::WebSocket::recv_message($ws)`, and return
 `Cannoli::Response::sent(101)`.
 
@@ -594,18 +611,18 @@ For hash-based handlers, call `Cannoli::WebSocket::accept(%req)`, loop on
 ```strada
 func handle_api(hash %req) hash {
     # Read request headers
-    my str $auth = Cannoli::Request::get_header(%req, "Authorization");
-    my str $content_type = Cannoli::Request::get_header(%req, "Content-Type");
+    my str $auth = Cannoli::Request::get_header(\%req, "Authorization");
+    my str $content_type = Cannoli::Request::get_header(\%req, "Content-Type");
 
     # Check authentication
     if (length($auth) == 0) {
         my hash %res = Cannoli::Response::json(401, "{\"error\":\"Unauthorized\"}");
-        Cannoli::Response::header(%res, "WWW-Authenticate", "Bearer");
+        Cannoli::Response::header(\%res, "WWW-Authenticate", "Bearer");
         return %res;
     }
 
     # Read cookies
-    my str $session = Cannoli::Request::get_cookie(%req, "session");
+    my str $session = Cannoli::Request::get_cookie(\%req, "session");
 
     # Process request...
     my str $data = "{\"user\":\"authenticated\",\"session\":\"" . $session . "\"}";
@@ -614,17 +631,17 @@ func handle_api(hash %req) hash {
     my hash %res = Cannoli::Response::json(200, $data);
 
     # Set CORS headers for API
-    Cannoli::Response::cors(%res, "*");
+    Cannoli::Response::cors(\%res, "*");
 
     # Set caching
-    Cannoli::Response::cache(%res, 300);  # 5 minutes
+    Cannoli::Response::cache(\%res, 300);  # 5 minutes
 
     # Set custom headers
-    Cannoli::Response::header(%res, "X-Request-Id", "req-12345");
-    Cannoli::Response::header(%res, "X-RateLimit-Remaining", "99");
+    Cannoli::Response::header(\%res, "X-Request-Id", "req-12345");
+    Cannoli::Response::header(\%res, "X-RateLimit-Remaining", "99");
 
     # Set/refresh session cookie
-    Cannoli::Response::set_cookie(%res, "session", $session, "Path=/; HttpOnly; Max-Age=86400");
+    Cannoli::Response::set_cookie(\%res, "session", $session, "Path=/; HttpOnly; Max-Age=86400");
 
     return %res;
 }
@@ -634,22 +651,22 @@ func handle_api(hash %req) hash {
 
 | Function | Description |
 |----------|-------------|
-| `Cannoli::Request::get_header(%req, $name)` | Get header value (case-insensitive) |
-| `Cannoli::Request::has_header(%req, $name)` | Check if header exists |
-| `Cannoli::Request::headers(%req)` | Get all headers as hash ref |
-| `Cannoli::Request::header_names(%req)` | Get array of header names |
-| `Cannoli::Request::get_cookie(%req, $name)` | Get cookie value |
-| `Cannoli::Request::cookies(%req)` | Get all cookies as hash |
-| `Cannoli::Request::user_agent(%req)` | Get User-Agent header |
-| `Cannoli::Request::host(%req)` | Get Host header |
-| `Cannoli::Request::referer(%req)` | Get Referer header |
-| `Cannoli::Request::accepts_json(%req)` | Check if client accepts JSON |
-| `Cannoli::Request::is_ajax(%req)` | Check if XHR request |
-| `Cannoli::Request::get_param(%req, $name)` | Get query/form parameter |
-| `Cannoli::Request::is_get(%req)` | Check if GET request |
-| `Cannoli::Request::is_post(%req)` | Check if POST request |
-| `Cannoli::Request::is_put(%req)` | Check if PUT request |
-| `Cannoli::Request::is_delete(%req)` | Check if DELETE request |
+| `Cannoli::Request::get_header(\%req, $name)` | Get header value (case-insensitive) |
+| `Cannoli::Request::has_header(\%req, $name)` | Check if header exists |
+| `Cannoli::Request::headers(\%req)` | Get all headers as hash ref |
+| `Cannoli::Request::header_names(\%req)` | Get array of header names |
+| `Cannoli::Request::get_cookie(\%req, $name)` | Get cookie value |
+| `Cannoli::Request::cookies(\%req)` | Get all cookies as hash |
+| `Cannoli::Request::user_agent(\%req)` | Get User-Agent header |
+| `Cannoli::Request::host(\%req)` | Get Host header |
+| `Cannoli::Request::referer(\%req)` | Get Referer header |
+| `Cannoli::Request::accepts_json(\%req)` | Check if client accepts JSON |
+| `Cannoli::Request::is_ajax(\%req)` | Check if XHR request |
+| `Cannoli::Request::get_param(\%req, $name)` | Get query/form parameter |
+| `Cannoli::Request::is_get(\%req)` | Check if GET request |
+| `Cannoli::Request::is_post(\%req)` | Check if POST request |
+| `Cannoli::Request::is_put(\%req)` | Check if PUT request |
+| `Cannoli::Request::is_delete(\%req)` | Check if DELETE request |
 
 ## Response Functions Reference
 
@@ -665,21 +682,21 @@ func handle_api(hash %req) hash {
 | `Cannoli::Response::method_not_allowed($allowed)` | 405 response |
 | `Cannoli::Response::internal_error($msg)` | 500 response |
 | `Cannoli::Response::sent($status)` | Mark response already sent (status for logging) |
-| `Cannoli::Response::header(%res, $name, $val)` | Set single header |
-| `Cannoli::Response::headers(%res, %hdrs)` | Set multiple headers |
-| `Cannoli::Response::get_header(%res, $name)` | Get header value |
-| `Cannoli::Response::has_header(%res, $name)` | Check if header set |
-| `Cannoli::Response::remove_header(%res, $name)` | Remove header |
-| `Cannoli::Response::cache(%res, $seconds)` | Set cache headers (0=no-cache) |
-| `Cannoli::Response::cors(%res, $origin)` | Set CORS headers |
-| `Cannoli::Response::set_cookie(%res, $name, $val, $opts)` | Set cookie |
+| `Cannoli::Response::header(\%res, $name, $val)` | Set single header |
+| `Cannoli::Response::headers(\%res, %hdrs)` | Set multiple headers |
+| `Cannoli::Response::get_header(\%res, $name)` | Get header value |
+| `Cannoli::Response::has_header(\%res, $name)` | Check if header set |
+| `Cannoli::Response::remove_header(\%res, $name)` | Remove header |
+| `Cannoli::Response::cache(\%res, $seconds)` | Set cache headers (0=no-cache) |
+| `Cannoli::Response::cors(\%res, $origin)` | Set CORS headers |
+| `Cannoli::Response::set_cookie(\%res, $name, $val, $opts)` | Set cookie |
 | `Cannoli::Response::text_with_headers($status, $body, %hdrs)` | Text + headers |
 | `Cannoli::Response::html_with_headers($status, $body, %hdrs)` | HTML + headers |
 | `Cannoli::Response::json_with_headers($status, $body, %hdrs)` | JSON + headers |
-| `Cannoli::Response::status(%res, $code)` | Set status code |
-| `Cannoli::Response::content_type(%res, $type)` | Set Content-Type |
-| `Cannoli::Response::body(%res, $content)` | Set body |
-| `Cannoli::Response::write(%res, $content)` | Append to body |
+| `Cannoli::Response::status(\%res, $code)` | Set status code |
+| `Cannoli::Response::content_type(\%res, $type)` | Set Content-Type |
+| `Cannoli::Response::body(\%res, $content)` | Set body |
+| `Cannoli::Response::write(\%res, $content)` | Append to body |
 
 ## Configuration File
 

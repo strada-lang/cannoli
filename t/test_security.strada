@@ -9,11 +9,11 @@ func test_response_header_injection() int {
     say("Testing response header validation...");
 
     my hash %res = Cannoli::Response::text(200, "ok");
-    Cannoli::Response::header(%res, "X-Good", "yes");
-    Cannoli::Response::header(%res, "X-Bad", "ok\r\nX-Evil: yes");
-    Cannoli::Response::header(%res, "Bad:Name", "yes");
+    Cannoli::Response::header(\%res, "X-Good", "yes");
+    Cannoli::Response::header(\%res, "X-Bad", "ok\r\nX-Evil: yes");
+    Cannoli::Response::header(\%res, "Bad:Name", "yes");
 
-    my str $raw = Cannoli::Response::build(%res);
+    my str $raw = Cannoli::Response::build(\%res);
     if (index($raw, "X-Good: yes") < 0) {
         say("  FAIL: valid header was not emitted");
         return 1;

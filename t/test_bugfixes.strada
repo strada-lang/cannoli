@@ -57,9 +57,9 @@ func test_fastcgi_binary_and_headers() int {
         "CONTENT_TYPE" => "application/json"
     );
     my hash %req = Cannoli::FastCGI::params_to_request(%fcgi_params);
-    if (Cannoli::Request::get_header(%req, "User-Agent") ne "FastCGIClient/1.0"
-        || Cannoli::Request::get_header(%req, "X-Custom-Token") ne "secret"
-        || Cannoli::Request::get_header(%req, "Content-Type") ne "application/json") {
+    if (Cannoli::Request::get_header(\%req, "User-Agent") ne "FastCGIClient/1.0"
+        || Cannoli::Request::get_header(\%req, "X-Custom-Token") ne "secret"
+        || Cannoli::Request::get_header(\%req, "Content-Type") ne "application/json") {
         say("  FAIL: FastCGI headers were not normalized for Request::get_header");
         return 1;
     }
@@ -157,7 +157,7 @@ func test_response_framing_and_headers() int {
     # chr(233) sets SVf_UTF8: 1 character, 2 UTF-8 bytes
     my str $utf8_body = "caf" . chr(233);
     my hash %res = Cannoli::Response::text(200, $utf8_body);
-    my str $wire = Cannoli::Response::build(%res);
+    my str $wire = Cannoli::Response::build(\%res);
     if (index($wire, "Content-Length: 5\r\n") < 0) {
         say("  FAIL: Content-Length used character count instead of UTF-8 byte length: " . $wire);
         return 1;
@@ -165,8 +165,8 @@ func test_response_framing_and_headers() int {
 
     # Lowercase header override should replace default Content-Type rather than duplicating it
     my hash %res2 = Cannoli::Response::new();
-    Cannoli::Response::header(%res2, "content-type", "application/json");
-    my str $wire2 = Cannoli::Response::build(%res2);
+    Cannoli::Response::header(\%res2, "content-type", "application/json");
+    my str $wire2 = Cannoli::Response::build(\%res2);
     if (index($wire2, "Content-Type:") >= 0 || index($wire2, "content-type: application/json\r\n") < 0) {
         say("  FAIL: case-insensitive header deduplication failed");
         return 1;
@@ -174,7 +174,7 @@ func test_response_framing_and_headers() int {
 
     # 204 No Content must omit body and Content-Length
     my hash %res204 = Cannoli::Response::text(204, "ignored");
-    my str $wire204 = Cannoli::Response::build(%res204);
+    my str $wire204 = Cannoli::Response::build(\%res204);
     if (index($wire204, "Content-Length") >= 0 || index($wire204, "ignored") >= 0) {
         say("  FAIL: 204 response should not include Content-Length or body");
         return 1;
@@ -218,10 +218,10 @@ func test_session_and_cookies() int {
 
     # Test Cannoli object session loading from compact Cookie header (no space after ';') and session_destroy Max-Age=0
     my hash %req = Cannoli::Request::parse("GET /logout HTTP/1.1\r\nCookie: foo=bar;cannoli_session=" . $sid . "\r\n\r\n");
-    my scalar $c = Cannoli::new(%req);
+    my scalar $c = Cannoli::new(\%req);
     $c->session_destroy();
     my hash %out_res = $c->build_response();
-    my str $set_cookie = Cannoli::Response::get_header(%out_res, "Set-Cookie");
+    my str $set_cookie = Cannoli::Response::get_header(\%out_res, "Set-Cookie");
     if (index($set_cookie, "Max-Age=0") < 0) {
         say("  FAIL: session_destroy did not emit Max-Age=0: " . $set_cookie);
         return 1;
@@ -254,13 +254,13 @@ func test_router_group_and_after_middleware() int {
     });
 
     my hash %req = Cannoli::Request::parse("GET /api/items/42 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    my hash %res = Cannoli::Router::dispatch($router, %req);
+    my hash %res = Cannoli::Router::dispatch($router, \%req);
     if ($res{"status"} != 200 || $res{"body"} ne "item=42") {
         say("  FAIL: Router::group dropped Cannoli handler or named param (:id)");
         return 1;
     }
-    if (Cannoli::Response::get_header(%res, "X-Before") ne "1"
-        || Cannoli::Response::get_header(%res, "X-After") ne "1") {
+    if (Cannoli::Response::get_header(\%res, "X-Before") ne "1"
+        || Cannoli::Response::get_header(\%res, "X-After") ne "1") {
         say("  FAIL: use_after headers were lost when before-middleware was active");
         return 1;
     }
@@ -296,7 +296,7 @@ func test_static_alias_and_method() int {
         say("  FAIL: /img_other/file.txt wrongly matched /img alias (status=" . $r2{"status"} . ")");
         return 1;
     }
-    if ($r3{"status"} != 405 || Cannoli::Response::get_header(%r3, "Allow") ne "GET, HEAD") {
+    if ($r3{"status"} != 405 || Cannoli::Response::get_header(\%r3, "Allow") ne "GET, HEAD") {
         say("  FAIL: POST to static server did not return 405 with Allow: GET, HEAD");
         return 1;
     }

@@ -52,7 +52,7 @@ func test_config_comments() void {
     check($c{"x.empty"} eq "", "value that is only a comment");
     check($c{"x.plain"} eq "v", "plain value");
     check($c{"x.color"} eq "", "a value starting with # is a comment");
-    check(scalar(@{Cannoli::Config::validate(%c)}) == 0, "the config validates");
+    check(scalar(@{Cannoli::Config::validate(\%c)}) == 0, "the config validates");
     core::unlink($f);
     core::rmdir($dir);
 }
@@ -139,7 +139,7 @@ func test_rotation() void {
     $cfg{"log.error_file"} = $dir . "/error.log";
     $cfg{"log.rotate_size"} = "1K";
     $cfg{"log.rotate_keep"} = "2";
-    Cannoli::Log::init(%cfg);
+    Cannoli::Log::init(\%cfg);
     check(Cannoli::Log::parse_size("10M") == 10485760 && Cannoli::Log::parse_size("2k") == 2048 && Cannoli::Log::parse_size("x") == 0, "size suffixes");
     my int $round = 1;
     while ($round <= 4) {
@@ -159,7 +159,7 @@ func test_rotation() void {
     $cfg{"log.access_file"} = "";
     $cfg{"log.error_file"} = "";
     $cfg{"log.rotate_size"} = "0";
-    Cannoli::Log::init(%cfg);
+    Cannoli::Log::init(\%cfg);
 }
 
 func test_rate_counter() void {

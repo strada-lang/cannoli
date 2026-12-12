@@ -1,7 +1,7 @@
 /* Configuration validation regressions. */
 
-func expect_error(hash %config, str $part) int {
-    my scalar $errors = Cannoli::Config::validate(%config);
+func expect_error(str $part, hash %config) int {
+    my scalar $errors = Cannoli::Config::validate(\%config);
     foreach my str $error (@{$errors}) {
         if (index($error, $part) >= 0) { return 0; }
     }
@@ -11,7 +11,7 @@ func expect_error(hash %config, str $part) int {
 
 func test_valid_defaults() int {
     my hash %config = Cannoli::Config::defaults();
-    my scalar $errors = Cannoli::Config::validate(%config);
+    my scalar $errors = Cannoli::Config::validate(\%config);
     if (scalar(@{$errors}) != 0) {
         say("  FAIL: defaults should be valid");
         return 1;
@@ -23,15 +23,15 @@ func test_numeric_validation() int {
     my int $failed = 0;
     my hash %bad_port = Cannoli::Config::defaults();
     $bad_port{"server.port"} = "abc";
-    $failed = $failed + expect_error(%bad_port, "server.port must be an integer");
+    $failed = $failed + expect_error("server.port must be an integer", %bad_port);
 
     my hash %bad_workers = Cannoli::Config::defaults();
     $bad_workers{"server.workers"} = "0";
-    $failed = $failed + expect_error(%bad_workers, "server.workers");
+    $failed = $failed + expect_error("server.workers", %bad_workers);
 
     my hash %bad_timeout = Cannoli::Config::defaults();
     $bad_timeout{"server.timeout"} = "-1";
-    $failed = $failed + expect_error(%bad_timeout, "server.timeout");
+    $failed = $failed + expect_error("server.timeout", %bad_timeout);
     return $failed;
 }
 
@@ -39,18 +39,18 @@ func test_boolean_and_log_validation() int {
     my int $failed = 0;
     my hash %bad_bool = Cannoli::Config::defaults();
     $bad_bool{"server.keep_alive"} = "perhaps";
-    $failed = $failed + expect_error(%bad_bool, "server.keep_alive");
+    $failed = $failed + expect_error("server.keep_alive", %bad_bool);
 
     my hash %bad_log = Cannoli::Config::defaults();
     $bad_log{"log.level"} = "verbose";
-    $failed = $failed + expect_error(%bad_log, "log.level");
+    $failed = $failed + expect_error("log.level", %bad_log);
     return $failed;
 }
 
 func test_ssl_validation() int {
     my hash %config = Cannoli::Config::defaults();
     $config{"ssl.enabled"} = "1";
-    my scalar $errors = Cannoli::Config::validate(%config);
+    my scalar $errors = Cannoli::Config::validate(\%config);
     if (scalar(@{$errors}) < 2) {
         say("  FAIL: enabled SSL should require certificate and key files");
         return 1;

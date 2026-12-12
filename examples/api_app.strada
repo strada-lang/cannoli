@@ -92,7 +92,7 @@ func main() int {
 
     # Create a new user
     Cannoli::App::post($app, "/api/users", func (hash %req) hash {
-        my str $name = Cannoli::Request::get_param(%req, "name");
+        my str $name = Cannoli::Request::get_param(\%req, "name");
 
         if (length($name) == 0) {
             return Cannoli::Response::json(400, json_error("Name is required"));
@@ -103,7 +103,7 @@ func main() int {
         $users{$id} = $name;
 
         my hash %res = Cannoli::Response::json(201, json_user($id, $name));
-        Cannoli::Response::header(%res, "Location", "/api/users/" . $id);
+        Cannoli::Response::header(\%res, "Location", "/api/users/" . $id);
         return %res;
     });
 
@@ -120,7 +120,7 @@ func main() int {
             return Cannoli::Response::json(404, json_error("User not found"));
         }
 
-        my str $name = Cannoli::Request::get_param(%req, "name");
+        my str $name = Cannoli::Request::get_param(\%req, "name");
         if (length($name) == 0) {
             return Cannoli::Response::json(400, json_error("Name is required"));
         }

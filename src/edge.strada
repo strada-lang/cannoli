@@ -495,10 +495,10 @@ func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
 # Turn the configuration's blocks into the structures the pipeline uses.
 # Returns {"edge" => ..., "errors" => [...]}. "edge" is undef when the
 # configuration declares none of these sections.
-func Cannoli_Edge_compile(hash %config) scalar {
+func Cannoli_Edge_compile(scalar $config) scalar {
     my scalar $errors = [];
-    my scalar $blocks = exists(%config, "_blocks") ? $config{"_blocks"} : [];
-    my str $file = exists(%config, "_config_file") ? ("" . $config{"_config_file"}) : "config";
+    my scalar $blocks = exists(%{$config}, "_blocks") ? $config->{"_blocks"} : [];
+    my str $file = exists(%{$config}, "_config_file") ? ("" . $config->{"_config_file"}) : "config";
     my hash %edge = ();
     $edge{"vhosts"} = [];
     $edge{"locations"} = [];
@@ -507,8 +507,8 @@ func Cannoli_Edge_compile(hash %config) scalar {
     $edge{"caches"} = {};
     $edge{"maps"} = {};
     $edge{"streams"} = [];
-    my str $vcm = lc(Cannoli::Config::get_str(%config, "ssl.verify_client", "off"));
-    $edge{"verify_client"} = ($vcm eq "on" || $vcm eq "optional") && Cannoli::Config::get_bool(%config, "ssl.enabled", 0) == 1 ? 1 : 0;
+    my str $vcm = lc(Cannoli::Config::get_str($config, "ssl.verify_client", "off"));
+    $edge{"verify_client"} = ($vcm eq "on" || $vcm eq "optional") && Cannoli::Config::get_bool($config, "ssl.enabled", 0) == 1 ? 1 : 0;
     my int $used = 0;
     my int $order = 0;
 
@@ -769,8 +769,8 @@ func Cannoli_Edge_inherit(scalar $loc, scalar $vloc) void {
 }
 
 # Validate the configuration's sections (cannoli -t, SIGHUP).
-func Cannoli_Edge_check(hash %config, scalar $errors) void {
-    my scalar $r = ::compile(%config);
+func Cannoli_Edge_check(scalar $config, scalar $errors) void {
+    my scalar $r = ::compile($config);
     foreach my str $e (@{$r->{"errors"}}) { push(@{$errors}, $e); }
 }
 
@@ -815,7 +815,7 @@ func Cannoli_Edge_ctx(scalar $edge, scalar $req) scalar {
 }
 
 func Cannoli_Edge_host(scalar $req) str {
-    my str $h = Cannoli::Request::get_header(%{$req}, "Host");
+    my str $h = Cannoli::Request::get_header($req, "Host");
     if (length($h) == 0) { return ""; }
     if (substr($h, 0, 1) eq "[") {
         my int $rb = index($h, "]");
@@ -871,12 +871,12 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
         if (!defined($ur)) { return ""; }
         my str $hn = substr($name, 14, length($name) - 14);
         $hn =~ s/_/-/g;
-        return Cannoli::Response::get_header(%{$ur}, $hn);
+        return Cannoli::Response::get_header($ur, $hn);
     }
     if ($name eq "server_name") { return "" . ($ctx->{"server_name"} // ::host($req)); }
     if ($name eq "server_port") { return "" . ($req->{"server_port"} // ""); }
     if ($name eq "content_type") { return "" . ($req->{"content_type"} // ""); }
-    if ($name eq "content_length") { return Cannoli::Request::get_header(%{$req}, "Content-Length"); }
+    if ($name eq "content_length") { return Cannoli::Request::get_header($req, "Content-Length"); }
     if ($name eq "request_length") { return "" . core::byte_length("" . ($req->{"body"} // "")); }
     if ($name eq "remote_user") { return "" . ($ctx->{"remote_user"} // ""); }
     if ($name eq "time_local") { return core::strftime("%d/%b/%Y:%H:%M:%S %z", core::localtime(core::time())); }
@@ -895,10 +895,10 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
         return "" . core::byte_length(defined($res->{"body"}) ? ("" . $res->{"body"}) : "");
     }
     if (length($name) > 5 && substr($name, 0, 5) eq "http_") {
-        if ($ctx->{"escape"} == 1) { my str $hn = substr($name, 5, length($name) - 5); $hn =~ s/_/-/g; return Cannoli::Log::escape(Cannoli::Request::get_header(%{$req}, $hn)); }
+        if ($ctx->{"escape"} == 1) { my str $hn = substr($name, 5, length($name) - 5); $hn =~ s/_/-/g; return Cannoli::Log::escape(Cannoli::Request::get_header($req, $hn)); }
         my str $h = substr($name, 5, length($name) - 5);
         $h =~ s/_/-/g;
-        return Cannoli::Request::get_header(%{$req}, $h);
+        return Cannoli::Request::get_header($req, $h);
     }
     if (length($name) > 13 && substr($name, 0, 13) eq "sent_http_") {
         return "";
@@ -909,7 +909,7 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
         return (defined($p) && exists(%{$p}, $an)) ? ("" . $p->{$an}) : "";
     }
     if (length($name) > 7 && substr($name, 0, 7) eq "cookie_") {
-        return Cannoli::Request::get_cookie(%{$req}, substr($name, 7, length($name) - 7));
+        return Cannoli::Request::get_cookie($req, substr($name, 7, length($name) - 7));
     }
     # map / geo
     my scalar $vars = $ctx->{"vars"};
@@ -1138,7 +1138,7 @@ func Cannoli_Edge_htpasswd(str $file) scalar {
 
 # The authenticated user, or "" (and the response is a 401).
 func Cannoli_Edge_auth_user(scalar $loc, scalar $req) str {
-    my str $h = Cannoli::Request::get_header(%{$req}, "Authorization");
+    my str $h = Cannoli::Request::get_header($req, "Authorization");
     if (length($h) < 7 || lc(substr($h, 0, 6)) ne "basic ") { return ""; }
     my str $dec = "";
     try { $dec = Cannoli::base64_decode(trim(substr($h, 6, length($h) - 6))); } catch ($de) { return ""; }
@@ -1166,7 +1166,7 @@ func Cannoli_Edge_status_page(int $code, str $text) hash {
     my hash %res = ();
     if ($code >= 300 && $code < 400) {
         %res = Cannoli::Response::redirect(::safe_uri($text), 0);
-        Cannoli::Response::status(%res, $code);
+        Cannoli::Response::status(\%res, $code);
         return %res;
     }
     if (length($text) > 0) {
@@ -1445,8 +1445,8 @@ func Cannoli_Edge_auth_request(scalar $server_ref, scalar $ctx, scalar $loc) sca
     if ($st == 401 || $st == 403) {
         my hash %deny = Cannoli::Response::error_page($st, $st == 401 ? "Unauthorized" : "Forbidden");
         if ($st == 401) {
-            my str $wa = Cannoli::Response::get_header(%ar, "WWW-Authenticate");
-            if (length($wa) > 0) { Cannoli::Response::header(%deny, "WWW-Authenticate", $wa); }
+            my str $wa = Cannoli::Response::get_header(\%ar, "WWW-Authenticate");
+            if (length($wa) > 0) { Cannoli::Response::header(\%deny, "WWW-Authenticate", $wa); }
         }
         return {"res" => \%deny};
     }
@@ -1487,7 +1487,7 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
                 my hash %r401 = Cannoli::Response::error_page(401, "Unauthorized");
                 my str $realm = "" . $loc->{"auth_realm"};
                 $realm =~ s/"//g;
-                Cannoli::Response::header(%r401, "WWW-Authenticate", "Basic realm=\"" . $realm . "\", charset=\"UTF-8\"");
+                Cannoli::Response::header(\%r401, "WWW-Authenticate", "Basic realm=\"" . $realm . "\", charset=\"UTF-8\"");
                 return {"res" => \%r401};
             }
             $ctx->{"remote_user"} = $user;
@@ -1566,32 +1566,32 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
 }
 
 # Response phase: add_header (on every response, as nginx's "always").
-func Cannoli_Edge_finish(scalar $ctx, hash %res) hash {
-    if (!defined($ctx)) { return %res; }
+func Cannoli_Edge_finish(scalar $ctx, scalar $res) hash {
+    if (!defined($ctx)) { return %{$res}; }
     my scalar $loc = $ctx->{"loc"};
-    if (!defined($loc)) { return %res; }
-    $ctx->{"res"} = \%res;
+    if (!defined($loc)) { return %{$res}; }
+    $ctx->{"res"} = $res;
     foreach my scalar $h (@{$loc->{"add_headers"}}) {
-        Cannoli::Response::add_header(%res, $h->[0], ::expand($ctx, $h->[1]));
+        Cannoli::Response::add_header($res, $h->[0], ::expand($ctx, $h->[1]));
     }
     # compress = on: brotli or gzip for text responses the client accepts
-    if (exists(%{$loc}, "compress") && $loc->{"compress"} == 1 && $res{"sent"} != 1 && !exists(%res, "_file")) {
-        Cannoli::Response::auto_compress(%res, Cannoli::Request::get_header(%{$ctx->{"req"}}, "Accept-Encoding"));
+    if (exists(%{$loc}, "compress") && $loc->{"compress"} == 1 && $res->{"sent"} != 1 && !exists(%{$res}, "_file")) {
+        Cannoli::Response::auto_compress($res, Cannoli::Request::get_header($ctx->{"req"}, "Accept-Encoding"));
     }
-    return %res;
+    return %{$res};
 }
 
 # ---------------------------------------------------------------------------
 # Access log format ([log] format = '...')
 # ---------------------------------------------------------------------------
 
-func Cannoli_Edge_log_line(str $format, scalar $edge, hash %req, hash %res, int $ms, scalar $ctx) str {
+func Cannoli_Edge_log_line(str $format, scalar $edge, scalar $req, scalar $res, int $ms, scalar $ctx) str {
     my scalar $c = $ctx;
-    if (!defined($c)) { $c = ::ctx(defined($edge) ? $edge : {"maps" => {}}, \%req); }
-    $c->{"res"} = \%res;
+    if (!defined($c)) { $c = ::ctx(defined($edge) ? $edge : {"maps" => {}}, $req); }
+    $c->{"res"} = $res;
     $c->{"ms"} = $ms;
-    if (exists(%res, "_upstream")) {
-        my scalar $u = $res{"_upstream"};
+    if (exists(%{$res}, "_upstream")) {
+        my scalar $u = $res->{"_upstream"};
         foreach my str $k (keys(%{$u})) { $c->{$k} = $u->{$k}; }
     }
     # client-supplied values are escaped ('"', '\\', control bytes), so a

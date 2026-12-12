@@ -347,9 +347,9 @@ func Cannoli_Request_header_normalize(str $name) str {
 }
 
 # Get a header value (case-insensitive)
-func Cannoli_Request_get_header(hash %req, str $name) str {
+func Cannoli_Request_get_header(scalar $req, str $name) str {
     my str $normalized = ::header_normalize($name);
-    my scalar $headers = $req{"headers"};
+    my scalar $headers = $req->{"headers"};
 
     if (exists(%{$headers}, $normalized)) {
         return $headers->{$normalized};
@@ -358,8 +358,8 @@ func Cannoli_Request_get_header(hash %req, str $name) str {
 }
 
 # Get a parameter value
-func Cannoli_Request_get_param(hash %req, str $name) str {
-    my scalar $params = $req{"params"};
+func Cannoli_Request_get_param(scalar $req, str $name) str {
+    my scalar $params = $req->{"params"};
 
     if (exists(%{$params}, $name)) {
         return $params->{$name};
@@ -368,43 +368,43 @@ func Cannoli_Request_get_param(hash %req, str $name) str {
 }
 
 # Check if request is a specific method
-func Cannoli_Request_is_get(hash %req) int {
-    return $req{"method"} eq "GET";
+func Cannoli_Request_is_get(scalar $req) int {
+    return $req->{"method"} eq "GET";
 }
 
-func Cannoli_Request_is_post(hash %req) int {
-    return $req{"method"} eq "POST";
+func Cannoli_Request_is_post(scalar $req) int {
+    return $req->{"method"} eq "POST";
 }
 
-func Cannoli_Request_is_put(hash %req) int {
-    return $req{"method"} eq "PUT";
+func Cannoli_Request_is_put(scalar $req) int {
+    return $req->{"method"} eq "PUT";
 }
 
-func Cannoli_Request_is_delete(hash %req) int {
-    return $req{"method"} eq "DELETE";
+func Cannoli_Request_is_delete(scalar $req) int {
+    return $req->{"method"} eq "DELETE";
 }
 
 # Get all headers as a hash reference
-func Cannoli_Request_headers(hash %req) scalar {
-    return $req{"headers"};
+func Cannoli_Request_headers(scalar $req) scalar {
+    return $req->{"headers"};
 }
 
 # Check if a header exists
-func Cannoli_Request_has_header(hash %req, str $name) int {
+func Cannoli_Request_has_header(scalar $req, str $name) int {
     my str $normalized = ::header_normalize($name);
-    my scalar $headers = $req{"headers"};
+    my scalar $headers = $req->{"headers"};
     return exists(%{$headers}, $normalized);
 }
 
 # Get all header names as an array
-func Cannoli_Request_header_names(hash %req) array {
-    my scalar $headers = $req{"headers"};
+func Cannoli_Request_header_names(scalar $req) array {
+    my scalar $headers = $req->{"headers"};
     return keys(%{$headers});
 }
 
 # Get a cookie value from the Cookie header
-func Cannoli_Request_get_cookie(hash %req, str $name) str {
-    my str $cookie_header = ::get_header(%req, "Cookie");
+func Cannoli_Request_get_cookie(scalar $req, str $name) str {
+    my str $cookie_header = ::get_header($req, "Cookie");
     if (length($cookie_header) == 0) {
         return "";
     }
@@ -427,9 +427,9 @@ func Cannoli_Request_get_cookie(hash %req, str $name) str {
 }
 
 # Get all cookies as a hash
-func Cannoli_Request_cookies(hash %req) hash {
+func Cannoli_Request_cookies(scalar $req) hash {
     my hash %cookies = ();
-    my str $cookie_header = ::get_header(%req, "Cookie");
+    my str $cookie_header = ::get_header($req, "Cookie");
     if (length($cookie_header) == 0) {
         return %cookies;
     }
@@ -450,23 +450,23 @@ func Cannoli_Request_cookies(hash %req) hash {
 }
 
 # Get the User-Agent header
-func Cannoli_Request_user_agent(hash %req) str {
-    return ::get_header(%req, "User-Agent");
+func Cannoli_Request_user_agent(scalar $req) str {
+    return ::get_header($req, "User-Agent");
 }
 
 # Get the Referer header
-func Cannoli_Request_referer(hash %req) str {
-    return ::get_header(%req, "Referer");
+func Cannoli_Request_referer(scalar $req) str {
+    return ::get_header($req, "Referer");
 }
 
 # Get the Host header
-func Cannoli_Request_host(hash %req) str {
-    return ::get_header(%req, "Host");
+func Cannoli_Request_host(scalar $req) str {
+    return ::get_header($req, "Host");
 }
 
 # Check if request accepts JSON
-func Cannoli_Request_accepts_json(hash %req) int {
-    my str $accept = ::get_header(%req, "Accept");
+func Cannoli_Request_accepts_json(scalar $req) int {
+    my str $accept = ::get_header($req, "Accept");
     if (index($accept, "application/json") >= 0) {
         return 1;
     }
@@ -477,14 +477,14 @@ func Cannoli_Request_accepts_json(hash %req) int {
 }
 
 # Check if request is AJAX/XHR
-func Cannoli_Request_is_ajax(hash %req) int {
-    my str $xhr = ::get_header(%req, "X-Requested-With");
+func Cannoli_Request_is_ajax(scalar $req) int {
+    my str $xhr = ::get_header($req, "X-Requested-With");
     return $xhr eq "XMLHttpRequest";
 }
 
 # Check if a parameter exists
-func Cannoli_Request_has_param(hash %req, str $name) int {
-    my scalar $params = $req{"params"};
+func Cannoli_Request_has_param(scalar $req, str $name) int {
+    my scalar $params = $req->{"params"};
     return exists(%{$params}, $name);
 }
 
@@ -681,11 +681,11 @@ func Cannoli_Request_parse_multipart(str $body, str $boundary) hash {
 }
 
 # Get an uploaded file by field name
-func Cannoli_Request_get_file(hash %req, str $name) scalar {
-    if (!exists(%req, "files")) {
+func Cannoli_Request_get_file(scalar $req, str $name) scalar {
+    if (!exists(%{$req}, "files")) {
         return undef;
     }
-    my scalar $files = $req{"files"};
+    my scalar $files = $req->{"files"};
     if (exists(%{$files}, $name)) {
         return $files->{$name};
     }
@@ -693,21 +693,21 @@ func Cannoli_Request_get_file(hash %req, str $name) scalar {
 }
 
 # Check if a file was uploaded with the given field name
-func Cannoli_Request_has_file(hash %req, str $name) int {
-    if (!exists(%req, "files")) {
+func Cannoli_Request_has_file(scalar $req, str $name) int {
+    if (!exists(%{$req}, "files")) {
         return 0;
     }
-    my scalar $files = $req{"files"};
+    my scalar $files = $req->{"files"};
     return exists(%{$files}, $name);
 }
 
 # Get all uploaded files as a hash reference
-func Cannoli_Request_files(hash %req) scalar {
-    if (!exists(%req, "files")) {
+func Cannoli_Request_files(scalar $req) scalar {
+    if (!exists(%{$req}, "files")) {
         my hash %empty = ();
         return \%empty;
     }
-    return $req{"files"};
+    return $req->{"files"};
 }
 
 # Get file content from a file hash
@@ -747,8 +747,8 @@ func Cannoli_Request_file_type(scalar $file) str {
 #
 
 # Check if request has JSON content type
-func Cannoli_Request_is_json(hash %req) int {
-    my str $ct = $req{"content_type"};
+func Cannoli_Request_is_json(scalar $req) int {
+    my str $ct = $req->{"content_type"};
     if (index($ct, "application/json") >= 0) {
         return 1;
     }
@@ -757,11 +757,11 @@ func Cannoli_Request_is_json(hash %req) int {
 
 # Parse JSON body - simple JSON parser
 # Returns parsed structure or undef on error
-func Cannoli_Request_parse_json_body(hash %req) scalar {
-    if (::is_json(%req) == 0) {
+func Cannoli_Request_parse_json_body(scalar $req) scalar {
+    if (::is_json($req) == 0) {
         return undef;
     }
-    my str $body = $req{"body"};
+    my str $body = $req->{"body"};
     if (length($body) == 0) {
         return undef;
     }

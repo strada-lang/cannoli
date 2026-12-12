@@ -1339,12 +1339,12 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
     my int $id = $st->{"id"};
     if ($st->{"error"} eq "too_large") {
         my hash %r413 = Cannoli::Response::payload_too_large($server_ref->{"max_body_size"});
-        ::respond_res($server_ref, $h, $cid, $id, %r413, 0, "");
+        ::respond_res($server_ref, $h, $cid, $id, \%r413, 0, "");
         return;
     }
     if ($st->{"error"} eq "bad") {
         my hash %r400 = Cannoli::Response::error_page(400, "Bad Request");
-        ::respond_res($server_ref, $h, $cid, $id, %r400, 0, "");
+        ::respond_res($server_ref, $h, $cid, $id, \%r400, 0, "");
         return;
     }
     my hash %start = core::gettimeofday();
@@ -1376,7 +1376,7 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
             $after = $d->{"after"};
             if (defined($c) && exists(%{$c}, "_h2_body")) {
                 %res = %{$c->{"_h2_res"}};
-                Cannoli::Response::body(%res, "" . $c->{"_h2_body"});
+                Cannoli::Response::body(\%res, "" . $c->{"_h2_body"});
             }
         } catch ($err) {
             Cannoli::Log::error("request " . $request_id . " " . $req{"method"} . " " . $req{"path"} . " failed: " . $err);
@@ -1386,10 +1386,10 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
     if ($res{"sent"} == 1 && $res{"status"} == 101) {
         %res = Cannoli::Response::error_page(400, "Bad Request");
     }
-    ::respond_res($server_ref, $h, $cid, $id, %res, $req{"method"} eq "HEAD" ? 1 : 0, $request_id);
+    ::respond_res($server_ref, $h, $cid, $id, \%res, $req{"method"} eq "HEAD" ? 1 : 0, $request_id);
     my hash %end = core::gettimeofday();
     my int $ms = ($end{"sec"} - $start{"sec"}) * 1000 + int(($end{"usec"} - $start{"usec"}) / 1000);
-    Cannoli::Log::request_timed(%req, %res, $ms);
+    Cannoli::Log::request_timed(\%req, \%res, $ms);
     my int $out_bytes = exists(%res, "_file_length") ? $res{"_file_length"} : core::byte_length(defined($res{"body"}) ? ("" . $res{"body"}) : "");
     Cannoli::Server::sb_record($res{"status"} + 0, $out_bytes, $ms);
     Cannoli::Server::record_request($ms);
@@ -1398,16 +1398,16 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
     }
 }
 
-func Cannoli_Http3_respond_res(scalar $server_ref, int $h, int $cid, int $id, hash %res, int $head_only, str $request_id) void {
-    Cannoli::Server::finish_headers($server_ref, %res, $request_id);
-    my str $body = defined($res{"body"}) ? ("" . $res{"body"}) : "";
-    my int $status = $res{"status"} + 0;
+func Cannoli_Http3_respond_res(scalar $server_ref, int $h, int $cid, int $id, scalar $res, int $head_only, str $request_id) void {
+    Cannoli::Server::finish_headers($server_ref, $res, $request_id);
+    my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
+    my int $status = $res->{"status"} + 0;
     if ($status < 200) { $status = 200; }
     my int $no_body = ($head_only == 1 || $status == 204 || $status == 304) ? 1 : 0;
-    my str $file = exists(%res, "_file") ? ("" . $res{"_file"}) : "";
-    if (length($file) == 0 && Cannoli::Response::has_header(%res, "Content-Length") == 0 && $no_body == 0) {
-        Cannoli::Response::header(%res, "Content-Length", "" . core::byte_length($body));
+    my str $file = exists(%{$res}, "_file") ? ("" . $res->{"_file"}) : "";
+    if (length($file) == 0 && Cannoli::Response::has_header($res, "Content-Length") == 0 && $no_body == 0) {
+        Cannoli::Response::header($res, "Content-Length", "" . core::byte_length($body));
     }
-    ::respond($h, $cid, $id, $status, Cannoli::Http2::head_lines(%res), $body, $file,
-              exists(%res, "_file_offset") ? $res{"_file_offset"} : 0, exists(%res, "_file_length") ? $res{"_file_length"} : 0, $no_body);
+    ::respond($h, $cid, $id, $status, Cannoli::Http2::head_lines($res), $body, $file,
+              exists(%{$res}, "_file_offset") ? $res->{"_file_offset"} : 0, exists(%{$res}, "_file_length") ? $res->{"_file_length"} : 0, $no_body);
 }
