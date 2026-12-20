@@ -133,7 +133,12 @@ k --cert mallory.pem --key mallory.key $T/open/ | grep -q "^verify=FAILED:certif
 [ "$(k --cert bob.pem --key bob.key $T/issuer/)" = "issuer-ok" ] && pass "client_cert_issuer" || fail "issuer: $(k --cert bob.pem --key bob.key $T/issuer/)"
 k $A $T/app/ | grep -q "^app verify=SUCCESS subject=$ADN serial=[0-9A-F]\+" && pass "\$c->client_cert_verify(), _subject(), _serial()" || fail "app: $(k $A $T/app/)"
 [ "$(k $A $T/px/)" = "dn=$ADN cert=yes" ] && pass "proxy_set_header with \$ssl_client_s_dn and \$ssl_client_escaped_cert" || fail "proxy: $(k $A $T/px/)"
-[ "$(k --http2 $A -w ' %{http_version}' $T/need/)" = "need-ok 2" ] && pass "over HTTP/2" || fail "h2: $(k --http2 $A -w ' %{http_version}' $T/need/)"
+# only a build with nghttp2 (and a curl that speaks HTTP/2) can answer over h2
+if nm "$BIN" 2>/dev/null | grep -q nghttp2_session_server_new && curl --version | grep -q HTTP2; then
+  [ "$(k --http2 $A -w ' %{http_version}' $T/need/)" = "need-ok 2" ] && pass "over HTTP/2" || fail "h2: $(k --http2 $A -w ' %{http_version}' $T/need/)"
+else
+  echo "  SKIP: over HTTP/2 (built without nghttp2)"
+fi
 [ "$(curl -s -m 5 http://127.0.0.1:$P/open/)" = "verify=NONE dn= issuer=" ] && [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$P/need/)" = 403 ] && pass "plain HTTP: no certificate" || fail "http"
 if [ $H3 = on ]; then
   h3() { local path="${@: -1}"; rm -f "$S/0"; "$H3PY" -I "$ROOT/t/h3client.py" "${@:1:$#-1}" --out "$S" 127.0.0.1 $TP "$path" >/dev/null 2>&1; cat "$S/0" 2>/dev/null; }

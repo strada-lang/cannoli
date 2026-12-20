@@ -109,6 +109,14 @@ __C__ {
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
 typedef struct { int socket_fd; SSL *ssl; SSL_CTX *ctx; } cannoli_ssl_head;
+/* An ssl:: handle is an id into the module's table, not a pointer (Strada
+ * 8e46d0e). strada_ssl_native() gives the connection struct behind it; the
+ * symbol is weak so that an older Strada, which lacks it, gives the
+ * "unexpected ssl module layout" error instead of a link failure. */
+extern void *strada_ssl_native(int64_t handle) __attribute__((weak));
+static cannoli_ssl_head *cannoli_ssl_native(int64_t handle) {
+    return strada_ssl_native ? (cannoli_ssl_head *)strada_ssl_native(handle) : NULL;
+}
 
 static int cannoli_h2_on = 0;
 
@@ -340,7 +348,7 @@ func configure(int $server, str $cert, str $key, str $min_version, str $ciphers,
     __C__ {
         char msg[300];
         msg[0] = '\0';
-        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(server);
+        cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(server));
         char *c = strada_to_str(cert), *k = strada_to_str(key), *mv = strada_to_str(min_version);
         char *cl = strada_to_str(ciphers), *cs = strada_to_str(suites);
         if (!h || h->socket_fd != (int)strada_to_int(expect_fd) || !h->ctx) {
@@ -424,7 +432,7 @@ func tls_extras(int $server, scalar $vhosts, str $ocsp, str $min_version, str $c
     if (length($err) == 0) {
         __C__ {
             char msg[300]; msg[0] = 0;
-            cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(server);
+            cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(server));
             char *o = strada_to_str(ocsp);
             if (!h || h->socket_fd != (int)strada_to_int(expect_fd) || !h->ctx) snprintf(msg, sizeof(msg), "unexpected ssl module layout");
             else if (!cannoli_ocsp_set(h->ctx, o ? o : "")) snprintf(msg, sizeof(msg), "ssl.ocsp_response %s: not a readable DER OCSP response", o ? o : "");
@@ -461,7 +469,7 @@ func tls_extras(int $server, scalar $vhosts, str $ocsp, str $min_version, str $c
         }
     }
     __C__ {
-        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(server);
+        cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(server));
         if (h && h->ctx) SSL_CTX_set_tlsext_servername_callback(h->ctx, cannoli_sni_cb);
     }
     return "";
@@ -472,7 +480,7 @@ func tls_extras(int $server, scalar $vhosts, str $ocsp, str $min_version, str $c
 func trust_file(int $conn, str $file) str {
     my scalar $err = "";
     __C__ {
-        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(conn));
         char *f = strada_to_str(file);
         if (!h || !h->ctx) { strada_decref(err); err = strada_new_str("no TLS context"); }
         else if (SSL_CTX_load_verify_locations(h->ctx, f, NULL) != 1) {
@@ -527,7 +535,7 @@ func client_info(int $conn) scalar {
     my scalar $vs = "";
     my scalar $ve = "";
     __C__ {
-        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(conn));
         X509 *x = NULL;
         if (h && h->socket_fd == (int)strada_to_int(expect_fd) && h->ssl) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -590,7 +598,7 @@ func alpn(int $conn) str {
     my int $expect_fd = ssl::fd($conn);
     my scalar $p = "";
     __C__ {
-        cannoli_ssl_head *h = (cannoli_ssl_head *)(intptr_t)strada_to_int(conn);
+        cannoli_ssl_head *h = cannoli_ssl_native(strada_to_int(conn));
         if (h && h->socket_fd == (int)strada_to_int(expect_fd) && h->ssl) {
             const unsigned char *d = NULL;
             unsigned int n = 0;
