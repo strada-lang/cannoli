@@ -51,6 +51,22 @@ func cannoli_dispatch(scalar $c) str {
         $c->end_chunked();
         return $c->done();
     }
+    # a part of a file as the body, sent by the server from disk
+    if ($p eq "/filepart") {
+        my str $f = core::getenv("CANNOLI_TEST_FILE");
+        $c->content_type("application/octet-stream");
+        if ($c->param("part") eq "1") {
+            $c->status(206);
+            $c->set_header("Content-Range", "bytes 1000000-1999999/3000000");
+            if (!$c->send_file_range($f, 1000000, 1000000)) { $c->status(500); }
+        } elsif ($c->param("part") eq "bad") {
+            $c->render_text("refused=" . ($c->send_file_range($f, 2999999, 2) ? 0 : 1)
+                . "," . ($c->send_file_range($f . ".none", 0, 1) ? 0 : 1));
+        } else {
+            if (!$c->send_file_range($f)) { $c->status(500); }
+        }
+        return $c->done();
+    }
     if ($p eq "/stream-small") {
         $c->content_type("text/plain");
         $c->start_chunked();
@@ -187,11 +203,28 @@ echo "$H" | grep -qi "^date:" && echo "$H" | grep -qi "^x-request-id:" && echo "
 stop $((P+1))
 
 echo "streaming in a classic worker"
+head -c 3000000 /dev/urandom > "$S/big.bin"
+export CANNOLI_TEST_FILE="$S/big.bin"
 "$BIN" -h 127.0.0.1 -p $((P+2)) -w 1 -l "$S/lib.so" > "$S/server3.log" 2>&1 &
 disown
 wait_up $((P+2)) || fail "classic server did not start"
 N=$(curl -s -m 20 "http://127.0.0.1:$((P+2))/stream" | wc -c)
 [ "$N" = 56800000 ] && pass "a 56 MB stream arrives complete" || fail "stream length $N"
+
+# \$c->send_file_range: the body is a part of a file, with a Content-Length
+U3="http://127.0.0.1:$((P+2))"
+H=$(curl -s -m 20 -D - -o "$S/whole.out" "$U3/filepart" | tr -d '\r')
+cmp -s "$S/whole.out" "$S/big.bin" && pass "send_file_range: the whole file arrives" || fail "send_file_range: the whole file differs"
+echo "$H" | grep -qi "^content-length: 3000000$" && ! echo "$H" | grep -qi "^transfer-encoding" \
+    && pass "send_file_range: Content-Length, not chunked" || fail "send_file_range headers: $(echo "$H" | tr '\n' ' ')"
+H=$(curl -s -m 20 -D - -o "$S/part.out" "$U3/filepart?part=1" | tr -d '\r')
+tail -c +1000001 "$S/big.bin" | head -c 1000000 | cmp -s - "$S/part.out" && pass "send_file_range: a part of the file" || fail "send_file_range: the part differs"
+echo "$H" | grep -q "^HTTP/1.1 206" && echo "$H" | grep -qi "^content-length: 1000000$" && echo "$H" | grep -qi "^content-range: bytes 1000000-1999999/3000000$" \
+    && pass "send_file_range: the handler's status and Content-Range, the part's length" || fail "send_file_range part headers: $(echo "$H" | tr '\n' ' ')"
+H=$(curl -s -m 5 -I "$U3/filepart" | tr -d '\r')
+echo "$H" | grep -qi "^content-length: 3000000$" && pass "send_file_range: HEAD has the length and no body" || fail "send_file_range HEAD: $(echo "$H" | tr '\n' ' ')"
+R=$(curl -s -m 5 "$U3/filepart?part=bad")
+[ "$R" = "refused=1,1" ] && pass "send_file_range: a range outside the file and a missing file are refused" || fail "send_file_range refusals: $R"
 stop $((P+2))
 
 echo "streaming over TLS"

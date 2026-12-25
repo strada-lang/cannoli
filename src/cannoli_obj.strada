@@ -756,6 +756,33 @@ func Cannoli_sendfile(scalar $self, str $filepath) scalar {
     return $self;
 }
 
+# $c->send_file_range($path, $offset, $length) - the response body is
+# $length bytes of the file $path, from byte $offset. The server sends
+# them from disk after the headers (with sendfile(2) where it can) and
+# they are never whole in memory; the response carries a Content-Length.
+# Status, content type and headers are the handler's: set 206 and
+# Content-Range for a part. $length < 0 means "to the end of the file".
+# Returns 1, or 0 when $path is not a regular file or the range is not
+# inside it (nothing is changed then).
+func Cannoli_send_file_range(scalar $self, str $path, int $offset = 0, int $length = -1) int {
+    if (!core::is_file($path)) { return 0; }
+
+    my scalar $st = core::stat($path);
+    if (!defined($st)) { return 0; }
+    my int $size = int($st->{"size"});
+
+    if ($offset < 0 || $offset > $size) { return 0; }
+    if ($length < 0) { $length = $size - $offset; }
+    if ($offset + $length > $size) { return 0; }
+
+    $self->{"_res_file"} = $path;
+    $self->{"_res_file_offset"} = $offset;
+    $self->{"_res_file_length"} = $length;
+    $self->{"_res_body"} = "";
+    $self->{"_res_touched"} = 1;
+    return 1;
+}
+
 #
 # Chunked Transfer Encoding Methods
 #
@@ -1053,6 +1080,20 @@ func Cannoli_build_response(scalar $self) hash {
         my str $name = $hdr_names[$i];
         ::copy_res_header(\%res, $name, $custom_hdrs->{$name});
         $i = $i + 1;
+    }
+
+    # A part of a file as the body ($c->send_file_range): the server sends
+    # it from disk after the headers. Its length is known; it is not
+    # compressed.
+    if (exists(%{$self}, "_res_file")) {
+        ::copy_res_header(\%res, "Content-Length", "" . $self->{"_res_file_length"});
+        $res{"body"} = "";
+        if ($self->{"_res_file_length"} > 0) {
+            $res{"_file"} = "" . $self->{"_res_file"};
+            $res{"_file_offset"} = $self->{"_res_file_offset"};
+            $res{"_file_length"} = $self->{"_res_file_length"};
+        }
+        return %res;
     }
 
     # Apply compression if enabled

@@ -942,6 +942,15 @@ How the response is chosen when `cannoli_dispatch` returns a non-empty string:
    starts with `{` or `[`, else `text/plain`, both with
    `X-Content-Type-Options: nosniff`.
 
+A large file, or a part of one, as the body:
+`$c->send_file_range($path, $offset, $length)` (`$offset` 0 and the rest
+of the file when left out). The server sends those bytes from disk after
+the headers, with `sendfile(2)` where it can, so they are never whole in
+memory, and the response carries their `Content-Length` (unlike a chunked
+stream). Status, content type and headers stay the handler's: set `206`
+and `Content-Range` for a part. It returns 0, and changes nothing, when
+`$path` is not a regular file or the range is not inside it.
+
 A returned string is never searched for directives and never served as HTML
 because it starts with `<`. Earlier versions treated `STATUS:code:...`,
 `REDIRECT:url` and `RESPONSE:...` at the start of the returned string as
