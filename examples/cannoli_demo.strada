@@ -22,11 +22,13 @@
 #
 # Now supports full OOP method dispatch: $c->method() syntax works!
 
+use Cannoli;
+
 func main() int {
     my scalar $app = Cannoli::App::new();
 
     # Home page using Cannoli object with OOP syntax
-    App::get_c($app, "/", func (scalar $c) void {
+    Cannoli::App::get_c($app, "/", func (scalar $c) void {
         $c->content_type("text/html");
         $c->write_body("<h1>Cannoli Object Demo</h1>");
         $c->write_body("<p>Welcome to the Cannoli-style handler demo!</p>");

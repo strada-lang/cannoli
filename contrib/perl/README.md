@@ -5,7 +5,7 @@ Runs Perl request handlers inside Cannoli through an embedded interpreter.
 ## Building
 
 ```bash
-cd lib/perl
+cd contrib/perl
 make            # builds cannoli_perl.so
 make test       # runs t/test_perl.sh against ../../cannoli
 ```
@@ -20,8 +20,8 @@ directory the library is in.
 ## Usage
 
 ```bash
-cannoli --library "./lib/perl/cannoli_perl.so:script=/path/to/app.pl;handler=MyApp::handle"
-cannoli --library "./lib/perl/cannoli_perl.so:lib=./lib;use=MyApp;handler=MyApp::dispatch"
+cannoli --library "./contrib/perl/cannoli_perl.so:script=/path/to/app.pl;handler=MyApp::handle"
+cannoli --library "./contrib/perl/cannoli_perl.so:lib=./lib;use=MyApp;handler=MyApp::dispatch"
 ```
 
 | Option | Description |

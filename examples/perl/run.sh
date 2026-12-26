@@ -11,9 +11,9 @@ CANNOLI_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PORT="${1:-8080}"
 
 # Check if Perl library is built
-if [ ! -f "$CANNOLI_DIR/lib/perl/cannoli_perl.so" ]; then
+if [ ! -f "$CANNOLI_DIR/contrib/perl/cannoli_perl.so" ]; then
     echo "Building Perl library..."
-    (cd "$CANNOLI_DIR/lib/perl" && make)
+    (cd "$CANNOLI_DIR/contrib/perl" && make)
 fi
 
 # Check if cannoli is built
@@ -32,7 +32,7 @@ echo ""
 
 cd "$CANNOLI_DIR"
 exec ./cannoli \
-    --library "./lib/perl/cannoli_perl.so:script=$SCRIPT_DIR/app.pl;handler=MyApp::handle" \
+    --library "./contrib/perl/cannoli_perl.so:script=$SCRIPT_DIR/app.pl;handler=MyApp::handle" \
     --dev \
     --debug \
     -p "$PORT"

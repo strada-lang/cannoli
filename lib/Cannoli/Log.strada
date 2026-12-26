@@ -16,6 +16,10 @@
 */
 package Cannoli::Log;
 
+use Cannoli::Config;
+use Cannoli::Edge;
+use Cannoli::Request;
+
 
 # cannoli/src/log.strada - Logging support
 #
@@ -43,7 +47,7 @@ my int $g_log_to_stdout = 0;  # For access log to stdout
 my str $g_log_format = "%m %p %s %b %Tms";  # Default console format
 
 # "10M" -> 10485760 (K, M, G suffixes; plain bytes otherwise; 0 if invalid)
-func Cannoli_Log_parse_size(str $raw) int {
+func parse_size(str $raw) int {
     my str $v = uc(trim($raw));
     if ($v !~ /^[0-9]+[KMG]?$/) { return 0; }
     my int $mult = 1;
@@ -58,7 +62,7 @@ func Cannoli_Log_parse_size(str $raw) int {
 # Initialize logging
 my str $g_access_format = "";   # [log] format = '...' (nginx log_format variables)
 
-func Cannoli_Log_init(scalar $config) void {
+func init(scalar $config) void {
     $g_access_format = Cannoli::Config::get_str($config, "log.format", "");
     $g_error_log_file = Cannoli::Config::get_str($config, "log.error_file", "");
     $g_access_log_file = Cannoli::Config::get_str($config, "log.access_file", "");
@@ -116,31 +120,31 @@ func Cannoli_Log_init(scalar $config) void {
 
 # Close log files (no-op, we open/close per write for safety in forked processes)
 # Configured log file paths (for handing them to server.user on startup)
-func Cannoli_Log_files() array {
+func files() array {
     my array @f = ();
     if (length($g_error_log_file) > 0) { push(@f, $g_error_log_file); }
     if (length($g_access_log_file) > 0) { push(@f, $g_access_log_file); }
     return @f;
 }
 
-func Cannoli_Log_close() void {
+func close() void {
     # Nothing to do - files are opened/closed per write
 }
 
 # Get current timestamp for the error log: [YYYY-MM-DD HH:MM:SS +zone]
-func Cannoli_Log_timestamp() str {
+func timestamp() str {
     return core::strftime("[%Y-%m-%d %H:%M:%S %z]", core::localtime(core::time()));
 }
 
 # Get timestamp for access log (Common Log Format): [DD/Mon/YYYY:HH:MM:SS +zone]
-func Cannoli_Log_access_timestamp() str {
+func access_timestamp() str {
     return core::strftime("[%d/%b/%Y:%H:%M:%S %z]", core::localtime(core::time()));
 }
 
 # Make a client-supplied value safe for a log line: '"' and '\' are
 # backslash-escaped and control bytes become \xHH, so a request cannot end
 # the field early or forge extra log lines.
-func Cannoli_Log_escape(str $s) str {
+func escape(str $s) str {
     if ($s !~ /[\x00-\x1f\x7f"\\]/) { return $s; }
     my str $out = "";
     my int $i = 0;
@@ -161,7 +165,7 @@ func Cannoli_Log_escape(str $s) str {
 }
 
 # Write to error log
-func Cannoli_Log_write_error(str $level, str $message) void {
+func write_error(str $level, str $message) void {
     my str $timestamp = ::timestamp();
     # one entry per line, whatever the message contains
     if (index($message, "\n") >= 0 || index($message, "\r") >= 0) {
@@ -186,28 +190,28 @@ func Cannoli_Log_write_error(str $level, str $message) void {
 }
 
 # Log error message
-func Cannoli_Log_error(str $message) void {
+func error(str $message) void {
     if ($g_log_level >= 1) {
         ::write_error("ERROR", $message);
     }
 }
 
 # Log warning message
-func Cannoli_Log_warn(str $message) void {
+func warn(str $message) void {
     if ($g_log_level >= 2) {
         ::write_error("WARN", $message);
     }
 }
 
 # Log info message
-func Cannoli_Log_info(str $message) void {
+func info(str $message) void {
     if ($g_log_level >= 3) {
         ::write_error("INFO", $message);
     }
 }
 
 # Log debug message
-func Cannoli_Log_debug(str $message) void {
+func debug(str $message) void {
     if ($g_log_level >= 4) {
         ::write_error("DEBUG", $message);
     }
@@ -216,7 +220,7 @@ func Cannoli_Log_debug(str $message) void {
 # Format a log line using the format string
 # Placeholders: %t=timestamp %m=method %p=path %s=status %b=bytes %T=time_ms
 #               %r=referer %a=user_agent %i=remote_ip %P=protocol
-func Cannoli_Log_format_line(str $format, str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) str {
+func format_line(str $format, str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) str {
     my str $result = "";
     my str $timestamp = "" . core::time();
     my str $status_str = "" . $status;
@@ -281,7 +285,7 @@ func Cannoli_Log_format_line(str $format, str $remote_ip, str $method, str $path
 
 # Log access in Combined Log Format
 # remote_ip - - [timestamp] "method path protocol" status size "referer" "user_agent"
-func Cannoli_Log_access(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) void {
+func access(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) void {
     my str $timestamp = ::access_timestamp();
 
     # Escape client-controlled fields, then default empty ones
@@ -320,7 +324,7 @@ func Cannoli_Log_access(str $remote_ip, str $method, str $path, str $protocol, i
 }
 
 # Convenience function for logging a request with timing
-func Cannoli_Log_request_timed(scalar $req, scalar $res, int $time_ms) void {
+func request_timed(scalar $req, scalar $res, int $time_ms) void {
     if (length($g_access_format) > 0) {
         my scalar $ectx = exists(%{$req}, "_edge_ctx") ? $req->{"_edge_ctx"} : undef;
         my scalar $edge = defined($ectx) ? $ectx->{"edge"} : undef;
@@ -348,7 +352,7 @@ func Cannoli_Log_request_timed(scalar $req, scalar $res, int $time_ms) void {
 }
 
 # One access-log line, already formatted
-func Cannoli_Log_access_line(str $line) void {
+func access_line(str $line) void {
     if (length($g_access_log_file) > 0) {
         my scalar $fh = core::open($g_access_log_file, "a");
         if (defined($fh)) {
@@ -362,7 +366,7 @@ func Cannoli_Log_access_line(str $line) void {
 }
 
 # Convenience function for logging a Cannoli::Log::request(backwards compatible, 0ms timing)
-func Cannoli_Log_request(scalar $req, scalar $res) void {
+func request(scalar $req, scalar $res) void {
     ::request_timed($req, $res, 0);
 }
 
@@ -375,7 +379,7 @@ my int $g_rotate_size = 0;         # bytes; 0 = no rotation (log.rotate_size)
 my int $g_rotate_keep = 5;         # Keep 5 old files
 
 # Configure log rotation
-func Cannoli_Log_set_rotation(int $max_size, int $keep_files) void {
+func set_rotation(int $max_size, int $keep_files) void {
     if ($max_size > 0) {
         $g_rotate_size = $max_size;
     }
@@ -385,7 +389,7 @@ func Cannoli_Log_set_rotation(int $max_size, int $keep_files) void {
 }
 
 # Get file size (returns 0 if file doesn't exist)
-func Cannoli_Log_file_size(str $path) int {
+func file_size(str $path) int {
     if (core::is_file($path) == 0) {
         return 0;
     }
@@ -395,7 +399,7 @@ func Cannoli_Log_file_size(str $path) int {
 
 # Rotate a log file
 # Renames: file -> file.1, file.1 -> file.2, etc.
-func Cannoli_Log_rotate(str $path) void {
+func rotate(str $path) void {
     if (core::is_file($path) == 0) {
         return;
     }
@@ -432,7 +436,7 @@ func Cannoli_Log_rotate(str $path) void {
 # (see Cannoli::Server::housekeeping): every process opens the log for each
 # line it writes, so a rename by one process is picked up by all of them,
 # while rotating from several processes at once would race.
-func Cannoli_Log_check_rotation() void {
+func check_rotation() void {
     if ($g_rotate_size <= 0) { return; }
     if (length($g_error_log_file) > 0) {
         ::rotate($g_error_log_file);
@@ -450,12 +454,12 @@ func Cannoli_Log_check_rotation() void {
 my int $g_json_log = 0;
 
 # Enable/disable JSON logging
-func Cannoli_Log_set_json_format(int $enabled) void {
+func set_json_format(int $enabled) void {
     $g_json_log = $enabled;
 }
 
 # Log access in JSON format
-func Cannoli_Log_access_json(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) str {
+func access_json(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) str {
     my str $timestamp = "" . core::time();
 
     my str $json = "{";
@@ -481,7 +485,7 @@ func Cannoli_Log_access_json(str $remote_ip, str $method, str $path, str $protoc
 }
 
 # Log error in JSON format
-func Cannoli_Log_error_json(str $level, str $message) str {
+func error_json(str $level, str $message) str {
     my str $timestamp = "" . core::time();
 
     my str $json = "{";
@@ -494,7 +498,7 @@ func Cannoli_Log_error_json(str $level, str $message) str {
 }
 
 # JSON string escape helper
-func Cannoli_Log_json_escape(str $s) str {
+func json_escape(str $s) str {
     my str $result = "";
     my int $len = length($s);
     my int $i = 0;
@@ -523,7 +527,7 @@ func Cannoli_Log_json_escape(str $s) str {
 }
 
 # Enhanced write to error log with optional JSON format
-func Cannoli_Log_write_error_enhanced(str $level, str $message) void {
+func write_error_enhanced(str $level, str $message) void {
     my str $line = "";
 
     if ($g_json_log == 1) {
@@ -547,7 +551,7 @@ func Cannoli_Log_write_error_enhanced(str $level, str $message) void {
 }
 
 # Enhanced access log with optional JSON format
-func Cannoli_Log_access_enhanced(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) void {
+func access_enhanced(str $remote_ip, str $method, str $path, str $protocol, int $status, int $size, str $referer, str $user_agent, int $time_ms) void {
     # Escape or default values
     if (length($referer) == 0) {
         $referer = "-";

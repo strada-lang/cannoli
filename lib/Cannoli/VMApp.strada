@@ -18,6 +18,8 @@ use Eval;
 
 package Cannoli::VMApp;
 
+use Cannoli::Log;
+
 # cannoli/src/vmapp.strada - handler applications run by the Strada VM
 #
 # A library given as a .strada file is not dlopen'ed: it is loaded into the
@@ -55,18 +57,18 @@ my int $g_vm_dev_reload = 0;
 my array @g_vm_hooks = ("cannoli_dispatch", "cannoli_init", "cannoli_after_request", "cannoli_worker_exit", "cannoli_tick");
 
 # 1 if a library path names a script for the VM rather than a shared object
-func Cannoli_VMApp_is_script(str $path) int {
+func is_script(str $path) int {
     my int $n = length($path);
     if ($n > 7 && substr($path, $n - 7, 7) eq ".strada") { return 1; }
     return 0;
 }
 
 # --dev: scripts that do not say reload=0 are reread when they change
-func Cannoli_VMApp_set_dev_reload(int $on) void {
+func set_dev_reload(int $on) void {
     $g_vm_dev_reload = $on;
 }
 
-func Cannoli_VMApp_option(str $config, str $key) str {
+func option(str $config, str $key) str {
     my int $kl = length($key);
     foreach my str $part (split(";", $config)) {
         my str $p = trim($part);
@@ -77,7 +79,7 @@ func Cannoli_VMApp_option(str $config, str $key) str {
     return "";
 }
 
-func Cannoli_VMApp_lib_dirs(str $path, str $config) scalar {
+func lib_dirs(str $path, str $config) scalar {
     my array @dirs = ();
     foreach my str $part (split(";", $config)) {
         my str $p = trim($part);
@@ -97,7 +99,7 @@ func Cannoli_VMApp_lib_dirs(str $path, str $config) scalar {
 # looks for that header under $STRADA_HOME/runtime or next to the running
 # executable, which for Cannoli is neither: point it at the installed
 # Strada unless the environment already says where it is.
-func Cannoli_VMApp_find_strada_home() void {
+func find_strada_home() void {
     my str $have = core::getenv("STRADA_HOME");
     if (defined($have) && length($have) > 0) { return; }
     foreach my str $home ("/usr/local/lib/strada", "/usr/lib/strada") {
@@ -108,7 +110,7 @@ func Cannoli_VMApp_find_strada_home() void {
     }
 }
 
-func Cannoli_VMApp_stamp(str $path) str {
+func stamp(str $path) str {
     my hash %st = core::stat($path);
     if (!exists(%st, "mtime")) { return ""; }
     return $st{"mtime"} . ":" . $st{"size"};
@@ -116,7 +118,7 @@ func Cannoli_VMApp_stamp(str $path) str {
 
 # (Re)read the script into the VM and collect references to its hooks.
 # Returns "" on success, or the error.
-func Cannoli_VMApp_compile(scalar $app) str {
+func compile(scalar $app) str {
     my str $path = $app->{"path"};
     if (core::is_file($path) == 0) { return "cannot read " . $path; }
     my str $code = slurp($path);
@@ -161,7 +163,7 @@ func Cannoli_VMApp_compile(scalar $app) str {
 
 # Load a script. Returns the application (a hash ref) or undef after
 # printing why not.
-func Cannoli_VMApp_load(str $path, str $config) scalar {
+func load(str $path, str $config) scalar {
     my hash %app = ();
     $app{"vm"} = 1;
     $app{"path"} = $path;
@@ -178,14 +180,14 @@ func Cannoli_VMApp_load(str $path, str $config) scalar {
     return \%app;
 }
 
-func Cannoli_VMApp_has(scalar $app, str $hook) int {
+func has(scalar $app, str $hook) int {
     return exists(%{$app->{"fns"}}, $hook) ? 1 : 0;
 }
 
 # Reread a changed script (checked at most once a second). A script that no
 # longer loads keeps running in its last good version and the error is
 # logged.
-func Cannoli_VMApp_check_reload(scalar $app) void {
+func check_reload(scalar $app) void {
     my int $want = $app->{"reload"};
     if ($want < 0) { $want = $g_vm_dev_reload; }
     if ($want != 1) { return; }
@@ -212,7 +214,7 @@ func Cannoli_VMApp_check_reload(scalar $app) void {
 my int $g_vm_busy = 0;
 my int $g_vm_wait_ms = 30000;
 
-func Cannoli_VMApp_enter() int {
+func enter() int {
     if ($g_vm_busy == 0) {
         $g_vm_busy = 1;
         return 1;
@@ -226,11 +228,11 @@ func Cannoli_VMApp_enter() int {
     return 1;
 }
 
-func Cannoli_VMApp_leave() void {
+func leave() void {
     $g_vm_busy = 0;
 }
 
-func Cannoli_VMApp_dispatch(scalar $app, scalar $c) scalar {
+func dispatch(scalar $app, scalar $c) scalar {
     if (::enter() == 0) {
         Cannoli::Log::warn("interpreted application busy for " . ($g_vm_wait_ms / 1000) . "s: answering 503 for " . $c->path());
         $c->status(503);
@@ -250,7 +252,7 @@ func Cannoli_VMApp_dispatch(scalar $app, scalar $c) scalar {
     return $ret;
 }
 
-func Cannoli_VMApp_after(scalar $app, scalar $c, int $elapsed_ms) void {
+func after(scalar $app, scalar $c, int $elapsed_ms) void {
     my scalar $fns = $app->{"fns"};
     if (!exists(%{$fns}, "cannoli_after_request")) { return; }
     if (::enter() == 0) { return; }
@@ -264,7 +266,7 @@ func Cannoli_VMApp_after(scalar $app, scalar $c, int $elapsed_ms) void {
 }
 
 # cannoli_worker_exit / cannoli_tick
-func Cannoli_VMApp_hook(scalar $app, str $hook) void {
+func hook(scalar $app, str $hook) void {
     if (::enter() == 0) { return; }
     try {
         ::check_reload($app);

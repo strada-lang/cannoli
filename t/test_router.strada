@@ -17,6 +17,8 @@
 
 # t/test_router.strada - Test URL router
 
+use Cannoli;
+
 func test_exact_match() int {
     say("Testing exact path matching...");
 

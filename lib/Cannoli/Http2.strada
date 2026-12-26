@@ -16,6 +16,12 @@
 */
 package Cannoli::Http2;
 
+use Cannoli::Log;
+use Cannoli::Proxy;
+use Cannoli::Request;
+use Cannoli::Response;
+use Cannoli::Server;
+
 # cannoli/src/http2.strada - HTTP/2 (RFC 9113) through nghttp2
 #
 #   [server]
@@ -202,7 +208,7 @@ static ssize_t h2_read_cb(nghttp2_session *s, int32_t id, uint8_t *buf, size_t l
 #endif
 }
 
-func Cannoli_Http2_available() int {
+func available() int {
     my scalar $r = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -213,7 +219,7 @@ func Cannoli_Http2_available() int {
 }
 
 # A new server session (0 when HTTP/2 is not built in).
-func Cannoli_Http2_session(int $max_body, int $max_streams) int {
+func session(int $max_body, int $max_streams) int {
     my scalar $h = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -250,7 +256,7 @@ func Cannoli_Http2_session(int $max_body, int $max_streams) int {
     return $h;
 }
 
-func Cannoli_Http2_free(int $h) void {
+func free(int $h) void {
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
         h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
@@ -265,7 +271,7 @@ func Cannoli_Http2_free(int $h) void {
 }
 
 # Feed received bytes. 0 = fine, -1 = protocol error (the connection ends).
-func Cannoli_Http2_feed(int $h, str $data) int {
+func feed(int $h, str $data) int {
     my scalar $r = -1;
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -281,7 +287,7 @@ func Cannoli_Http2_feed(int $h, str $data) int {
 }
 
 # Bytes nghttp2 wants to send now ("" = none).
-func Cannoli_Http2_pending(int $h) str {
+func pending(int $h) str {
     my scalar $out = "";
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -300,7 +306,7 @@ func Cannoli_Http2_pending(int $h) str {
 }
 
 # 1 while the session still wants to read or write.
-func Cannoli_Http2_alive(int $h) int {
+func alive(int $h) int {
     my scalar $r = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -313,7 +319,7 @@ func Cannoli_Http2_alive(int $h) int {
 
 # The next stream whose request is complete: {"id", "raw" => an HTTP/1.1
 # request text, "scheme", "error" => "" | "too_large" | "bad"} or undef.
-func Cannoli_Http2_next(int $h) scalar {
+func next(int $h) scalar {
     my scalar $id = 0;
     my scalar $raw = "";
     my scalar $scheme = "";
@@ -360,7 +366,7 @@ func Cannoli_Http2_next(int $h) scalar {
 
 # Answer a stream. $head: "Name: value\r\n" lines (already filtered);
 # either $body, or a file part ($file, $offset, $len) when $file is set.
-func Cannoli_Http2_respond(int $h, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
+func respond(int $h, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
     my scalar $r = -1;
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
@@ -434,7 +440,7 @@ func Cannoli_Http2_respond(int $h, int $id, int $status, str $head, str $body, s
 }
 
 # Refuse a stream (RST_STREAM with REFUSED_STREAM / PROTOCOL_ERROR).
-func Cannoli_Http2_reset(int $h, int $id) void {
+func reset(int $h, int $id) void {
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
         h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
@@ -443,7 +449,7 @@ func Cannoli_Http2_reset(int $h, int $id) void {
     }
 }
 
-func Cannoli_Http2_goaway(int $h) void {
+func goaway(int $h) void {
     __C__ {
 #ifdef CANNOLI_HAVE_NGHTTP2
         h2_conn *c = (h2_conn *)(intptr_t)strada_to_int(h);
@@ -455,7 +461,7 @@ func Cannoli_Http2_goaway(int $h) void {
 my array @g_h2_drop = ("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te");
 
 # The response headers in HTTP/2 form: no connection-specific headers.
-func Cannoli_Http2_head_lines(scalar $res) str {
+func head_lines(scalar $res) str {
     my str $out = "";
     my scalar $hdrs = $res->{"headers"};
     if (!defined($hdrs)) { return ""; }
@@ -474,7 +480,7 @@ func Cannoli_Http2_head_lines(scalar $res) str {
 
 # Serve an HTTP/2 connection. $already: bytes read before we knew (the
 # cleartext preface). Returns when the client is done or goes away.
-func Cannoli_Http2_serve(scalar $server_ref, scalar $conn, str $already) void {
+func serve(scalar $server_ref, scalar $conn, str $already) void {
     my int $h = ::session($server_ref->{"max_body_size"}, 100);
     if ($h == 0) { return; }
     my int $idle_ms = $server_ref->{"loop_mode"} == 1 ? 180000 : $server_ref->{"keep_alive_timeout"} * 1000;
@@ -522,7 +528,7 @@ func Cannoli_Http2_serve(scalar $server_ref, scalar $conn, str $already) void {
 my int $_g_h2_stop = 0;
 
 # One request of an HTTP/2 connection, dispatched like an HTTP/1.1 one.
-func Cannoli_Http2_stream_request(scalar $server_ref, scalar $conn, int $h, scalar $st) void {
+func stream_request(scalar $server_ref, scalar $conn, int $h, scalar $st) void {
     my int $id = $st->{"id"};
     if ($st->{"error"} eq "too_large") {
         my hash %r413 = Cannoli::Response::payload_too_large($server_ref->{"max_body_size"});
@@ -558,7 +564,7 @@ func Cannoli_Http2_stream_request(scalar $server_ref, scalar $conn, int $h, scal
             $c = $d->{"c"};
             $after = $d->{"after"};
             if (defined($c) && exists(%{$c}, "_h2_body")) {
-                # a chunked stream collected by $c (see Cannoli_start_chunked)
+                # a chunked stream collected by $c (see start_chunked)
                 %res = %{$c->{"_h2_res"}};
                 Cannoli::Response::body(\%res, "" . $c->{"_h2_body"});
             }
@@ -583,7 +589,7 @@ func Cannoli_Http2_stream_request(scalar $server_ref, scalar $conn, int $h, scal
     }
 }
 
-func Cannoli_Http2_respond_res(scalar $server_ref, int $h, int $id, scalar $res, int $head_only, str $request_id) void {
+func respond_res(scalar $server_ref, int $h, int $id, scalar $res, int $head_only, str $request_id) void {
     Cannoli::Server::finish_headers($server_ref, $res, $request_id);
     my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
     my int $status = $res->{"status"} + 0;

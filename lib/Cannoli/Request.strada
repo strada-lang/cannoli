@@ -22,7 +22,7 @@ package Cannoli::Request;
 # Parses incoming HTTP requests into a structured format
 
 # Create a new empty request object
-func Cannoli_Request_new() hash {
+func new() hash {
     my hash %req = ();
 
     $req{"method"} = "GET";
@@ -52,7 +52,7 @@ func Cannoli_Request_new() hash {
 # escape (%2F, %20, %00, UTF-8 bytes) is left exactly as sent: decoding
 # those could turn data into a path separator or a string terminator. A
 # trailing slash is significant and kept.
-func Cannoli_Request_normalize_path(str $p) str {
+func normalize_path(str $p) str {
     my int $n = length($p);
     if ($n == 0 || substr($p, 0, 1) ne "/") { return $p; }
     if (index($p, "%") < 0 && index($p, "//") < 0 && index($p, "/.") < 0) { return $p; }
@@ -99,7 +99,7 @@ func Cannoli_Request_normalize_path(str $p) str {
 }
 
 # Parse an HTTP request from raw data
-func Cannoli_Request_parse(str $data) hash {
+func parse(str $data) hash {
     my hash %req = ::new();
 
     # Split headers and body
@@ -235,7 +235,7 @@ func Cannoli_Request_parse(str $data) hash {
 }
 
 # Parse query string into hash
-func Cannoli_Request_parse_query(str $qs) scalar {
+func parse_query(str $qs) scalar {
     my hash %params = ();
 
     if (length($qs) == 0) {
@@ -264,7 +264,7 @@ func Cannoli_Request_parse_query(str $qs) scalar {
 }
 
 # URL decode a string
-func Cannoli_Request_url_decode(str $s) str {
+func url_decode(str $s) str {
     my str $result = "";
     my int $i = 0;
     my int $len = length($s);
@@ -294,7 +294,7 @@ func Cannoli_Request_url_decode(str $s) str {
 }
 
 # Convert hex string to integer
-func Cannoli_Request_hex_to_int(str $hex) int {
+func hex_to_int(str $hex) int {
     my int $result = 0;
     my int $i = 0;
     my int $len = length($hex);
@@ -325,7 +325,7 @@ func Cannoli_Request_hex_to_int(str $hex) int {
 }
 
 # Normalize header name (lowercase)
-func Cannoli_Request_header_normalize(str $name) str {
+func header_normalize(str $name) str {
     my str $result = "";
     my int $i = 0;
     my int $len = length($name);
@@ -347,7 +347,7 @@ func Cannoli_Request_header_normalize(str $name) str {
 }
 
 # Get a header value (case-insensitive)
-func Cannoli_Request_get_header(scalar $req, str $name) str {
+func get_header(scalar $req, str $name) str {
     my str $normalized = ::header_normalize($name);
     my scalar $headers = $req->{"headers"};
 
@@ -358,7 +358,7 @@ func Cannoli_Request_get_header(scalar $req, str $name) str {
 }
 
 # Get a parameter value
-func Cannoli_Request_get_param(scalar $req, str $name) str {
+func get_param(scalar $req, str $name) str {
     my scalar $params = $req->{"params"};
 
     if (exists(%{$params}, $name)) {
@@ -368,42 +368,42 @@ func Cannoli_Request_get_param(scalar $req, str $name) str {
 }
 
 # Check if request is a specific method
-func Cannoli_Request_is_get(scalar $req) int {
+func is_get(scalar $req) int {
     return $req->{"method"} eq "GET";
 }
 
-func Cannoli_Request_is_post(scalar $req) int {
+func is_post(scalar $req) int {
     return $req->{"method"} eq "POST";
 }
 
-func Cannoli_Request_is_put(scalar $req) int {
+func is_put(scalar $req) int {
     return $req->{"method"} eq "PUT";
 }
 
-func Cannoli_Request_is_delete(scalar $req) int {
+func is_delete(scalar $req) int {
     return $req->{"method"} eq "DELETE";
 }
 
 # Get all headers as a hash reference
-func Cannoli_Request_headers(scalar $req) scalar {
+func headers(scalar $req) scalar {
     return $req->{"headers"};
 }
 
 # Check if a header exists
-func Cannoli_Request_has_header(scalar $req, str $name) int {
+func has_header(scalar $req, str $name) int {
     my str $normalized = ::header_normalize($name);
     my scalar $headers = $req->{"headers"};
     return exists(%{$headers}, $normalized);
 }
 
 # Get all header names as an array
-func Cannoli_Request_header_names(scalar $req) array {
+func header_names(scalar $req) array {
     my scalar $headers = $req->{"headers"};
     return keys(%{$headers});
 }
 
 # Get a cookie value from the Cookie header
-func Cannoli_Request_get_cookie(scalar $req, str $name) str {
+func get_cookie(scalar $req, str $name) str {
     my str $cookie_header = ::get_header($req, "Cookie");
     if (length($cookie_header) == 0) {
         return "";
@@ -427,7 +427,7 @@ func Cannoli_Request_get_cookie(scalar $req, str $name) str {
 }
 
 # Get all cookies as a hash
-func Cannoli_Request_cookies(scalar $req) hash {
+func cookies(scalar $req) hash {
     my hash %cookies = ();
     my str $cookie_header = ::get_header($req, "Cookie");
     if (length($cookie_header) == 0) {
@@ -450,22 +450,22 @@ func Cannoli_Request_cookies(scalar $req) hash {
 }
 
 # Get the User-Agent header
-func Cannoli_Request_user_agent(scalar $req) str {
+func user_agent(scalar $req) str {
     return ::get_header($req, "User-Agent");
 }
 
 # Get the Referer header
-func Cannoli_Request_referer(scalar $req) str {
+func referer(scalar $req) str {
     return ::get_header($req, "Referer");
 }
 
 # Get the Host header
-func Cannoli_Request_host(scalar $req) str {
+func host(scalar $req) str {
     return ::get_header($req, "Host");
 }
 
 # Check if request accepts JSON
-func Cannoli_Request_accepts_json(scalar $req) int {
+func accepts_json(scalar $req) int {
     my str $accept = ::get_header($req, "Accept");
     if (index($accept, "application/json") >= 0) {
         return 1;
@@ -477,13 +477,13 @@ func Cannoli_Request_accepts_json(scalar $req) int {
 }
 
 # Check if request is AJAX/XHR
-func Cannoli_Request_is_ajax(scalar $req) int {
+func is_ajax(scalar $req) int {
     my str $xhr = ::get_header($req, "X-Requested-With");
     return $xhr eq "XMLHttpRequest";
 }
 
 # Check if a parameter exists
-func Cannoli_Request_has_param(scalar $req, str $name) int {
+func has_param(scalar $req, str $name) int {
     my scalar $params = $req->{"params"};
     return exists(%{$params}, $name);
 }
@@ -494,7 +494,7 @@ func Cannoli_Request_has_param(scalar $req, str $name) int {
 
 # Extract boundary from Content-Type header
 # Content-Type: multipart/form-data; boundary=----WebKitFormBoundary...
-func Cannoli_Request_extract_boundary(str $content_type) str {
+func extract_boundary(str $content_type) str {
     my array @parts = split(";", $content_type);
     if (scalar(@parts) < 2 || lc(trim($parts[0])) ne "multipart/form-data") {
         return "";
@@ -525,7 +525,7 @@ func Cannoli_Request_extract_boundary(str $content_type) str {
 
 # Extract a parameter value from Content-Disposition header
 # e.g., form-data; name="fieldname"; filename="file.txt"
-func Cannoli_Request_extract_disposition_param(str $header, str $param_name) str {
+func extract_disposition_param(str $header, str $param_name) str {
     my str $search = $param_name . "=\"";
     my int $pos = index($header, $search);
     if ($pos < 0) {
@@ -555,7 +555,7 @@ func Cannoli_Request_extract_disposition_param(str $header, str $param_name) str
 
 # Parse a single multipart part
 # Returns hash with: name, filename, content_type, content, size
-func Cannoli_Request_parse_multipart_part(str $part) hash {
+func parse_multipart_part(str $part) hash {
     my hash %result = ();
     $result{"name"} = "";
     $result{"filename"} = "";
@@ -608,7 +608,7 @@ func Cannoli_Request_parse_multipart_part(str $part) hash {
 
 # Parse multipart form data body (binary-safe, literal boundary matching)
 # Returns hash with: params (hash ref), Cannoli::Request::files(hash ref)
-func Cannoli_Request_parse_multipart(str $body, str $boundary) hash {
+func parse_multipart(str $body, str $boundary) hash {
     my hash %result = ();
     my hash %params = ();
     my hash %files = ();
@@ -681,7 +681,7 @@ func Cannoli_Request_parse_multipart(str $body, str $boundary) hash {
 }
 
 # Get an uploaded file by field name
-func Cannoli_Request_get_file(scalar $req, str $name) scalar {
+func get_file(scalar $req, str $name) scalar {
     if (!exists(%{$req}, "files")) {
         return undef;
     }
@@ -693,7 +693,7 @@ func Cannoli_Request_get_file(scalar $req, str $name) scalar {
 }
 
 # Check if a file was uploaded with the given field name
-func Cannoli_Request_has_file(scalar $req, str $name) int {
+func has_file(scalar $req, str $name) int {
     if (!exists(%{$req}, "files")) {
         return 0;
     }
@@ -702,7 +702,7 @@ func Cannoli_Request_has_file(scalar $req, str $name) int {
 }
 
 # Get all uploaded files as a hash reference
-func Cannoli_Request_files(scalar $req) scalar {
+func files(scalar $req) scalar {
     if (!exists(%{$req}, "files")) {
         my hash %empty = ();
         return \%empty;
@@ -711,7 +711,7 @@ func Cannoli_Request_files(scalar $req) scalar {
 }
 
 # Get file content from a file hash
-func Cannoli_Request_file_content(scalar $file) str {
+func file_content(scalar $file) str {
     if (!defined($file) || reftype($file) ne "HASH") {
         return "";
     }
@@ -719,7 +719,7 @@ func Cannoli_Request_file_content(scalar $file) str {
 }
 
 # Get original filename from a file hash
-func Cannoli_Request_file_name(scalar $file) str {
+func file_name(scalar $file) str {
     if (!defined($file) || reftype($file) ne "HASH") {
         return "";
     }
@@ -727,7 +727,7 @@ func Cannoli_Request_file_name(scalar $file) str {
 }
 
 # Get file size from a file hash
-func Cannoli_Request_file_size(scalar $file) int {
+func file_size(scalar $file) int {
     if (!defined($file) || reftype($file) ne "HASH") {
         return 0;
     }
@@ -735,7 +735,7 @@ func Cannoli_Request_file_size(scalar $file) int {
 }
 
 # Get content type from a file hash
-func Cannoli_Request_file_type(scalar $file) str {
+func file_type(scalar $file) str {
     if (!defined($file) || reftype($file) ne "HASH") {
         return "";
     }
@@ -747,7 +747,7 @@ func Cannoli_Request_file_type(scalar $file) str {
 #
 
 # Check if request has JSON content type
-func Cannoli_Request_is_json(scalar $req) int {
+func is_json(scalar $req) int {
     my str $ct = $req->{"content_type"};
     if (index($ct, "application/json") >= 0) {
         return 1;
@@ -757,7 +757,7 @@ func Cannoli_Request_is_json(scalar $req) int {
 
 # Parse JSON body - simple JSON parser
 # Returns parsed structure or undef on error
-func Cannoli_Request_parse_json_body(scalar $req) scalar {
+func parse_json_body(scalar $req) scalar {
     if (::is_json($req) == 0) {
         return undef;
     }
@@ -770,7 +770,7 @@ func Cannoli_Request_parse_json_body(scalar $req) scalar {
 
 # Simple JSON parser
 # Handles: objects, arrays, strings, numbers, true, false, null
-func Cannoli_Request_json_skip_ws(str $json, int $pos) int {
+func json_skip_ws(str $json, int $pos) int {
     my int $len = length($json);
     while ($pos < $len) {
         my str $ch = substr($json, $pos, 1);
@@ -782,7 +782,7 @@ func Cannoli_Request_json_skip_ws(str $json, int $pos) int {
     return $pos;
 }
 
-func Cannoli_Request_json_utf8_encode(int $cp) str {
+func json_utf8_encode(int $cp) str {
     if ($cp < 0 || $cp > 1114111) {
         return "";
     }
@@ -810,7 +810,7 @@ func Cannoli_Request_json_utf8_encode(int $cp) str {
 # Maximum nesting of arrays/objects accepted from a request body. The parser
 # is recursive; without a bound ~500 "[" characters exhaust the recursion
 # limit and kill the worker.
-func Cannoli_Request_json_too_deep(str $json, int $max_depth) int {
+func json_too_deep(str $json, int $max_depth) int {
     my int $depth = 0;
     my int $in_str = 0;
     my int $i = 0;
@@ -833,7 +833,7 @@ func Cannoli_Request_json_too_deep(str $json, int $max_depth) int {
     return 0;
 }
 
-func Cannoli_Request_json_parse(str $json) scalar {
+func json_parse(str $json) scalar {
     if (::json_too_deep($json, 128) == 1) {
         return undef;
     }
@@ -849,7 +849,7 @@ func Cannoli_Request_json_parse(str $json) scalar {
 }
 
 # Parse JSON object starting at pos, returns object hashref (or undef on error)
-func Cannoli_Request_json_parse_object(str $json, int $start) scalar {
+func json_parse_object(str $json, int $start) scalar {
     my scalar $res = ::json_parse_object_with_end($json, $start);
     if (!defined($res)) {
         return undef;
@@ -857,7 +857,7 @@ func Cannoli_Request_json_parse_object(str $json, int $start) scalar {
     return $res->{"value"};
 }
 
-func Cannoli_Request_json_parse_object_with_end(str $json, int $start) scalar {
+func json_parse_object_with_end(str $json, int $start) scalar {
     my hash %obj = ();
     my int $len = length($json);
     if ($start >= $len || substr($json, $start, 1) ne "{") {
@@ -909,7 +909,7 @@ func Cannoli_Request_json_parse_object_with_end(str $json, int $start) scalar {
 }
 
 # Parse JSON array starting at pos, returns arrayref (or undef on error)
-func Cannoli_Request_json_parse_array(str $json, int $start) scalar {
+func json_parse_array(str $json, int $start) scalar {
     my scalar $res = ::json_parse_array_with_end($json, $start);
     if (!defined($res)) {
         return undef;
@@ -917,7 +917,7 @@ func Cannoli_Request_json_parse_array(str $json, int $start) scalar {
     return $res->{"value"};
 }
 
-func Cannoli_Request_json_parse_array_with_end(str $json, int $start) scalar {
+func json_parse_array_with_end(str $json, int $start) scalar {
     my array @arr = ();
     my int $len = length($json);
     if ($start >= $len || substr($json, $start, 1) ne "[") {
@@ -959,7 +959,7 @@ func Cannoli_Request_json_parse_array_with_end(str $json, int $start) scalar {
 }
 
 # Parse JSON string starting at pos, returns {value, end_pos} or undef on error
-func Cannoli_Request_json_parse_string(str $json, int $start) scalar {
+func json_parse_string(str $json, int $start) scalar {
     my int $len = length($json);
     if ($start >= $len || substr($json, $start, 1) ne "\"") {
         return undef;
@@ -1020,7 +1020,7 @@ func Cannoli_Request_json_parse_string(str $json, int $start) scalar {
 }
 
 # Parse any JSON value, returns {value, end_pos} or undef on error
-func Cannoli_Request_json_parse_any(str $json, int $start) scalar {
+func json_parse_any(str $json, int $start) scalar {
     my int $len = length($json);
     my int $pos = ::json_skip_ws($json, $start);
 
@@ -1128,7 +1128,7 @@ func Cannoli_Request_json_parse_any(str $json, int $start) scalar {
 }
 
 # Find matching end bracket/brace
-func Cannoli_Request_json_find_end(str $json, int $start, str $open, str $close) int {
+func json_find_end(str $json, int $start, str $open, str $close) int {
     my int $depth = 0;
     my int $pos = $start;
     my int $len = length($json);
@@ -1165,7 +1165,7 @@ func Cannoli_Request_json_find_end(str $json, int $start, str $open, str $close)
 }
 
 # Parse JSON value (for top-level primitives)
-func Cannoli_Request_json_parse_value(str $json, int $pos) scalar {
+func json_parse_value(str $json, int $pos) scalar {
     if (::json_too_deep($json, 128) == 1) {
         return undef;
     }

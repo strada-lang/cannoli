@@ -16,6 +16,14 @@
 */
 package Cannoli::Main;
 
+use Cannoli;
+use Cannoli::App;
+use Cannoli::CGI;
+use Cannoli::Config;
+use Cannoli::Request;
+use Cannoli::Response;
+use Cannoli::Static;
+
 
 # cannoli/src/main.strada - Main entry point
 #
@@ -37,7 +45,7 @@ package Cannoli::Main;
 #   --help              Show help message
 #   --version           Show version
 
-func Cannoli_Main_print_help() void {
+func print_help() void {
     say("Cannoli - Preforking Web Server & Framework for Strada");
     say("");
     say("Usage: cannoli [options]");
@@ -137,7 +145,7 @@ func Cannoli_Main_print_help() void {
     say("  cannoli --ssl --ssl-cert cert.pem --ssl-key key.pem");
 }
 
-func Cannoli_Main_print_version() void {
+func print_version() void {
     say("Cannoli 1.0.0");
     say("A preforking web server and framework for Strada");
     say("Built with Strada");
@@ -145,7 +153,7 @@ func Cannoli_Main_print_version() void {
 
 # Handler functions for the demo app
 
-func Cannoli_Main_handle_home(hash %req) hash {
+func handle_home(hash %req) hash {
     exists(%req, "__unused__");
     my str $html = "<!DOCTYPE html>\n";
     $html = $html . "<html>\n<head>\n";
@@ -171,7 +179,7 @@ func Cannoli_Main_handle_home(hash %req) hash {
     return Cannoli::Response::html(200, $html);
 }
 
-func Cannoli_Main_handle_hello(hash %req) hash {
+func handle_hello(hash %req) hash {
     exists(%req, "__unused__");
     return Cannoli::Response::text(200, "Hello, World!");
 }
@@ -179,19 +187,19 @@ func Cannoli_Main_handle_hello(hash %req) hash {
 # Global static server config (for static file mode)
 my scalar $g_static_server = undef;
 
-func Cannoli_Main_handle_static_request(hash %req) hash {
+func handle_static_request(hash %req) hash {
     my str $method = $req{"method"};
     my str $path = $req{"path"};
     return Cannoli::Static::handle_request($g_static_server, $method, $path, $req{"headers"});
 }
 
-func Cannoli_Main_handle_json(hash %req) hash {
+func handle_json(hash %req) hash {
     exists(%req, "__unused__");
     my str $json = "{\"message\":\"Hello from Cannoli\",\"status\":\"ok\",\"version\":\"1.0.0\"}";
     return Cannoli::Response::json(200, $json);
 }
 
-func Cannoli_Main_handle_user(hash %req) hash {
+func handle_user(hash %req) hash {
     my scalar $captures = $req{"captures"};
     my str $user_id = "unknown";
 
@@ -203,7 +211,7 @@ func Cannoli_Main_handle_user(hash %req) hash {
     return Cannoli::Response::json(200, $json);
 }
 
-func Cannoli_Main_handle_echo(hash %req) hash {
+func handle_echo(hash %req) hash {
     my str $message = Cannoli::Request::get_param(\%req, "message");
 
     if (length($message) == 0) {
@@ -213,14 +221,14 @@ func Cannoli_Main_handle_echo(hash %req) hash {
     return Cannoli::Response::text(200, "Echo: " . $message);
 }
 
-func Cannoli_Main_handle_submit(hash %req) hash {
+func handle_submit(hash %req) hash {
     my str $body = $req{"body"};
     my str $json = "{\"received\":\"true\",\"body_length\":\"" . length($body) . "\"}";
     return Cannoli::Response::json(200, $json);
 }
 
 # Headers demo - shows request headers and sets custom response headers
-func Cannoli_Main_handle_headers(hash %req) hash {
+func handle_headers(hash %req) hash {
     my str $html = "<!DOCTYPE html>\n<html>\n<head>\n";
     $html = $html . "<title>Headers Demo</title>\n";
     $html = $html . "<style>body { font-family: sans-serif; max-width: 800px; margin: 50px auto; }\n";
@@ -281,31 +289,31 @@ func Cannoli_Main_handle_headers(hash %req) hash {
     return %res;
 }
 
-func Cannoli_Main_handle_not_found(hash %req) hash {
+func handle_not_found(hash %req) hash {
     my str $path = $req{"path"};
     return Cannoli::Response::error_page(404, "Page not found: " . $path);
 }
 
 # Create the demo application
-func Cannoli_Main_create_demo_app() scalar {
+func create_demo_app() scalar {
     my scalar $app = Cannoli::App::new();
 
     # Register routes
-    Cannoli::App::get($app, "/", \&Cannoli_Main_handle_home);
-    Cannoli::App::get($app, "/hello", \&Cannoli_Main_handle_hello);
-    Cannoli::App::get($app, "/json", \&Cannoli_Main_handle_json);
-    Cannoli::App::get($app, "/user/([0-9]+)", \&Cannoli_Main_handle_user);
-    Cannoli::App::get($app, "/echo", \&Cannoli_Main_handle_echo);
-    Cannoli::App::get($app, "/headers", \&Cannoli_Main_handle_headers);
-    Cannoli::App::post($app, "/submit", \&Cannoli_Main_handle_submit);
+    Cannoli::App::get($app, "/", \&Cannoli::Main::handle_home);
+    Cannoli::App::get($app, "/hello", \&Cannoli::Main::handle_hello);
+    Cannoli::App::get($app, "/json", \&Cannoli::Main::handle_json);
+    Cannoli::App::get($app, "/user/([0-9]+)", \&Cannoli::Main::handle_user);
+    Cannoli::App::get($app, "/echo", \&Cannoli::Main::handle_echo);
+    Cannoli::App::get($app, "/headers", \&Cannoli::Main::handle_headers);
+    Cannoli::App::post($app, "/submit", \&Cannoli::Main::handle_submit);
 
     # Custom 404
-    Cannoli::App::not_found($app, \&Cannoli_Main_handle_not_found);
+    Cannoli::App::not_found($app, \&Cannoli::Main::handle_not_found);
 
     return $app;
 }
 
-func Cannoli_Main_main(int $argc, array @argv) int {
+func run(int $argc, array @argv) int {
     # CGI: from here on nothing but the response may reach standard output
     # (see Cannoli::CGI). Decided before anything is printed.
     my int $want_cgi = Cannoli::CGI::detected();
@@ -577,7 +585,7 @@ func Cannoli_Main_main(int $argc, array @argv) int {
         }
 
         # Register catch-all route for static files (GET/HEAD served, others 405)
-        Cannoli::App::any($app, "/.*", \&Cannoli_Main_handle_static_request);
+        Cannoli::App::any($app, "/.*", \&Cannoli::Main::handle_static_request);
 
         say("Static file server mode");
         say("Document root: " . $static_root);
@@ -611,5 +619,5 @@ package main;
 
 # Entry point wrapper for the Cannoli binary
 func main(int $argc, array @argv) int {
-    return Cannoli::Main::main($argc, @argv);
+    return Cannoli::Main::run($argc, @argv);
 }

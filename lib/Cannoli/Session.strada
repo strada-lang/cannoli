@@ -16,6 +16,8 @@
 */
 package Cannoli::Session;
 
+use Cannoli::Log;
+
 
 # cannoli/src/session.strada - Session management
 #
@@ -56,7 +58,7 @@ static int cannoli_private_dir(const char *path) {
 }
 }
 
-func Cannoli_Session_private_dir(str $path) int {
+func private_dir(str $path) int {
     my scalar $ok = 0;
     __C__ {
         char *p = strada_to_str(path);
@@ -69,7 +71,7 @@ func Cannoli_Session_private_dir(str $path) int {
 # Initialize session system: make sure the directory is ours alone. If the
 # configured one is not (e.g. pre-created by another user), fall back to a
 # per-user directory; if that fails too, sessions are not stored at all.
-func Cannoli_Session_init() void {
+func init() void {
     if ($g_session_dir_ok == 1) { return; }
     if (::private_dir($g_session_dir) == 1) {
         $g_session_dir_ok = 1;
@@ -87,7 +89,7 @@ func Cannoli_Session_init() void {
 }
 
 # Configure session settings
-func Cannoli_Session_configure(str $dir, str $cookie_name, int $ttl) void {
+func configure(str $dir, str $cookie_name, int $ttl) void {
     if (length($dir) > 0) {
         $g_session_dir = $dir;
         $g_session_dir_ok = 0;
@@ -102,7 +104,7 @@ func Cannoli_Session_configure(str $dir, str $cookie_name, int $ttl) void {
 }
 
 # Generate a secure session ID (32 hex characters)
-func Cannoli_Session_generate_id() str {
+func generate_id() str {
     my str $id = core::random_bytes_hex(16);
     if (::is_valid_id($id) == 1) {
         return $id;
@@ -110,7 +112,7 @@ func Cannoli_Session_generate_id() str {
     return "";
 }
 
-func Cannoli_Session_is_valid_id(str $id) int {
+func is_valid_id(str $id) int {
     if (length($id) != 32) { return 0; }
 
     my int $i = 0;
@@ -128,12 +130,12 @@ func Cannoli_Session_is_valid_id(str $id) int {
 }
 
 # Get session file path
-func Cannoli_Session_file_path(str $id) str {
+func file_path(str $id) str {
     return $g_session_dir . "/sess_" . $id;
 }
 
 # Create a new session
-func Cannoli_Session_new() scalar {
+func new() scalar {
     ::init();
 
     my hash %session = ();
@@ -146,7 +148,7 @@ func Cannoli_Session_new() scalar {
 }
 
 # Read the stored copy of a session: {created, modified, data} or undef.
-func Cannoli_Session_read_stored(str $id) scalar {
+func read_stored(str $id) scalar {
     my str $path = ::file_path($id);
     if (core::is_file($path) == 0) {
         return undef;
@@ -185,7 +187,7 @@ func Cannoli_Session_read_stored(str $id) scalar {
 
 # The stored form of every value in $data: what save() compares against to
 # find out what this request changed.
-func Cannoli_Session_snapshot(scalar $data) scalar {
+func snapshot(scalar $data) scalar {
     my hash %snap = ();
     foreach my str $key (keys(%{$data})) {
         my scalar $v = $data->{$key};
@@ -195,7 +197,7 @@ func Cannoli_Session_snapshot(scalar $data) scalar {
 }
 
 # Load a session by ID
-func Cannoli_Session_load(str $id) scalar {
+func load(str $id) scalar {
     if (::is_valid_id($id) == 0) {
         return undef;
     }
@@ -221,13 +223,13 @@ func Cannoli_Session_load(str $id) scalar {
 # It is held only for the read-merge-write in save() (no waiting on a
 # client while holding it), so a plain blocking lock is safe in loop
 # workers too.
-func Cannoli_Session_lock() scalar {
+func lock() scalar {
     my scalar $fh = core::open($g_session_dir . "/.lock", "a");
     if (defined($fh)) { core::flock(core::fileno($fh), 2); }
     return $fh;
 }
 
-func Cannoli_Session_unlock(scalar $fh) void {
+func unlock(scalar $fh) void {
     if (defined($fh)) {
         core::flock(core::fileno($fh), 8);
         core::close($fh);
@@ -241,7 +243,7 @@ func Cannoli_Session_unlock(scalar $fh) void {
 # whatever the other one changed. save() therefore writes only what this
 # request changed (compared with what it loaded) on top of the copy that is
 # stored now, under a lock.
-func Cannoli_Session_save(scalar $session) int {
+func save(scalar $session) int {
     ::init();
     if ($g_session_dir_ok != 1) { return 0; }
 
@@ -304,7 +306,7 @@ func Cannoli_Session_save(scalar $session) int {
 my int $g_cleanup_interval = 300;
 my int $g_cleanup_checked = 0;
 
-func Cannoli_Session_maybe_cleanup() void {
+func maybe_cleanup() void {
     my int $now = core::time();
     if ($now - $g_cleanup_checked < 30) { return; }
     $g_cleanup_checked = $now;
@@ -316,7 +318,7 @@ func Cannoli_Session_maybe_cleanup() void {
 
 # Give a session a new ID (data kept), removing the stored copy under the
 # old one. Defends against session fixation when called at login.
-func Cannoli_Session_regenerate(scalar $session) void {
+func regenerate(scalar $session) void {
     my str $old = $session->{"id"};
     $session->{"id"} = ::generate_id();
     if (length($old) > 0 && ::is_valid_id($old) == 1) {
@@ -326,7 +328,7 @@ func Cannoli_Session_regenerate(scalar $session) void {
 }
 
 # Destroy a session
-func Cannoli_Session_destroy(str $id) void {
+func destroy(str $id) void {
     if (::is_valid_id($id) == 0) {
         return;
     }
@@ -337,7 +339,7 @@ func Cannoli_Session_destroy(str $id) void {
 }
 
 # Get a value from session
-func Cannoli_Session_get(scalar $session, str $key) scalar {
+func get(scalar $session, str $key) scalar {
     my scalar $data = $session->{"data"};
     if (exists(%{$data}, $key)) {
         return $data->{$key};
@@ -346,13 +348,13 @@ func Cannoli_Session_get(scalar $session, str $key) scalar {
 }
 
 # Set a value in session
-func Cannoli_Session_set(scalar $session, str $key, scalar $value) void {
+func set(scalar $session, str $key, scalar $value) void {
     my scalar $data = $session->{"data"};
     $data->{$key} = $value;
 }
 
 # Delete a value from session
-func Cannoli_Session_delete(scalar $session, str $key) void {
+func delete(scalar $session, str $key) void {
     my scalar $data = $session->{"data"};
     if (exists(%{$data}, $key)) {
         delete($data->{$key});
@@ -360,7 +362,7 @@ func Cannoli_Session_delete(scalar $session, str $key) void {
 }
 
 # Check if session has a key
-func Cannoli_Session_has(scalar $session, str $key) int {
+func has(scalar $session, str $key) int {
     my scalar $data = $session->{"data"};
     if (exists(%{$data}, $key) && defined($data->{$key})) {
         return 1;
@@ -369,22 +371,22 @@ func Cannoli_Session_has(scalar $session, str $key) int {
 }
 
 # Get session ID
-func Cannoli_Session_id(scalar $session) str {
+func id(scalar $session) str {
     return $session->{"id"};
 }
 
 # Get cookie name
-func Cannoli_Session_cookie_name() str {
+func cookie_name() str {
     return $g_session_cookie;
 }
 
 # Get TTL
-func Cannoli_Session_ttl() int {
+func ttl() int {
     return $g_session_ttl;
 }
 
 # Encode a value for storage (escape newlines and equals)
-func Cannoli_Session_encode_value(scalar $value) str {
+func encode_value(scalar $value) str {
     if (!defined($value)) {
         return "";
     }
@@ -418,7 +420,7 @@ func Cannoli_Session_encode_value(scalar $value) str {
 }
 
 # Decode a stored value
-func Cannoli_Session_decode_value(str $s) str {
+func decode_value(str $s) str {
     my str $result = "";
     my int $i = 0;
     my int $len = length($s);
@@ -456,7 +458,7 @@ func Cannoli_Session_decode_value(str $s) str {
 
 # Clean up expired sessions and abandoned temporary files. Returns the
 # number of sessions removed.
-func Cannoli_Session_cleanup() int {
+func cleanup() int {
     if (core::is_dir($g_session_dir) == 0) {
         return 0;
     }

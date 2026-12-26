@@ -16,6 +16,13 @@
 */
 package Cannoli::App;
 
+use Cannoli::CGI;
+use Cannoli::Config;
+use Cannoli::FastCGI;
+use Cannoli::Log;
+use Cannoli::Router;
+use Cannoli::Server;
+
 
 # cannoli/src/app.strada - Application helpers and base
 #
@@ -23,7 +30,7 @@ package Cannoli::App;
 # Note: Due to Strada closure limitations, handlers are function references
 
 # Create a new application with router
-func Cannoli_App_new() scalar {
+func new() scalar {
     my hash %app = ();
     $app{"router"} = Cannoli::Router::new();
     $app{"config"} = Cannoli::Config::defaults();
@@ -31,34 +38,34 @@ func Cannoli_App_new() scalar {
 }
 
 # Configure the application
-func Cannoli_App_configure(scalar $app, str $config_file) void {
+func configure(scalar $app, str $config_file) void {
     if (length($config_file) > 0 && core::is_file($config_file)) {
         $app->{"config"} = Cannoli::Config::parse_file($config_file);
     }
 }
 
 # Add a GET route - handler is a function reference
-func Cannoli_App_get(scalar $app, str $pattern, scalar $handler) void {
+func get(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::get($app->{"router"}, $pattern, $handler);
 }
 
 # Add a POST route
-func Cannoli_App_post(scalar $app, str $pattern, scalar $handler) void {
+func post(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::post($app->{"router"}, $pattern, $handler);
 }
 
 # Add a PUT route
-func Cannoli_App_put(scalar $app, str $pattern, scalar $handler) void {
+func put(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::put($app->{"router"}, $pattern, $handler);
 }
 
 # Add a DELETE route
-func Cannoli_App_delete_route(scalar $app, str $pattern, scalar $handler) void {
+func delete_route(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::delete_route($app->{"router"}, $pattern, $handler);
 }
 
 # Add a route for any method
-func Cannoli_App_any(scalar $app, str $pattern, scalar $handler) void {
+func any(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::any($app->{"router"}, $pattern, $handler);
 }
 
@@ -67,52 +74,52 @@ func Cannoli_App_any(scalar $app, str $pattern, scalar $handler) void {
 #
 
 # Add a GET route with Cannoli handler
-func Cannoli_App_get_c(scalar $app, str $pattern, scalar $handler) void {
+func get_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::get_c($app->{"router"}, $pattern, $handler);
 }
 
 # Add a POST route with Cannoli handler
-func Cannoli_App_post_c(scalar $app, str $pattern, scalar $handler) void {
+func post_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::post_c($app->{"router"}, $pattern, $handler);
 }
 
 # Add a PUT route with Cannoli handler
-func Cannoli_App_put_c(scalar $app, str $pattern, scalar $handler) void {
+func put_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::put_c($app->{"router"}, $pattern, $handler);
 }
 
 # Add a DELETE route with Cannoli handler
-func Cannoli_App_delete_c(scalar $app, str $pattern, scalar $handler) void {
+func delete_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::delete_c($app->{"router"}, $pattern, $handler);
 }
 
 # Add a PATCH route with Cannoli handler
-func Cannoli_App_patch_c(scalar $app, str $pattern, scalar $handler) void {
+func patch_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::patch_c($app->{"router"}, $pattern, $handler);
 }
 
 # Add a route for any method with Cannoli handler
-func Cannoli_App_any_c(scalar $app, str $pattern, scalar $handler) void {
+func any_c(scalar $app, str $pattern, scalar $handler) void {
     Cannoli::Router::any_c($app->{"router"}, $pattern, $handler);
 }
 
 # Set custom 404 handler
-func Cannoli_App_not_found(scalar $app, scalar $handler) void {
+func not_found(scalar $app, scalar $handler) void {
     Cannoli::Router::set_not_found($app->{"router"}, $handler);
 }
 
 # Set custom error handler (generic catch-all)
-func Cannoli_App_error_handler(scalar $app, scalar $handler) void {
+func error_handler(scalar $app, scalar $handler) void {
     Cannoli::Router::set_error_handler($app->{"router"}, $handler);
 }
 
 # Register handler for specific error code (404, 500, etc.)
-func Cannoli_App_error(scalar $app, int $code, scalar $handler) void {
+func error(scalar $app, int $code, scalar $handler) void {
     Cannoli::Router::set_error_code_handler($app->{"router"}, $code, $handler);
 }
 
 # Run the application
-func Cannoli_App_run(scalar $app) int {
+func run(scalar $app) int {
     my scalar $config_ref = $app->{"config"};
     my hash %config = %{$config_ref};
     # command-line -p/--port, -h/--host, -w/--workers, --fastcgi, --socket
@@ -159,7 +166,7 @@ func Cannoli_App_run(scalar $app) int {
 }
 
 # Run in single-process mode (for development)
-func Cannoli_App_run_dev(scalar $app) int {
+func run_dev(scalar $app) int {
     my scalar $config_ref = $app->{"config"};
     my hash %config = %{$config_ref};
     # command-line -p/--port, -h/--host, -w/--workers, --fastcgi, --socket
@@ -179,14 +186,14 @@ func Cannoli_App_run_dev(scalar $app) int {
 }
 
 # Print all registered routes
-func Cannoli_App_dump_routes(scalar $app) void {
+func dump_routes(scalar $app) void {
     Cannoli::Router::dump_routes($app->{"router"});
 }
 
 # ===== Template helpers =====
 
 # Simple template rendering (replace {{variable}} with values)
-func Cannoli_App_render_template(str $template, scalar $vars_ref) str {
+func render_template(str $template, scalar $vars_ref) str {
     my str $result = $template;
     my hash %vars = %{$vars_ref};
     my array @k = keys(%vars);
@@ -214,7 +221,7 @@ func Cannoli_App_render_template(str $template, scalar $vars_ref) str {
 
 # ===== JSON helpers =====
 
-func Cannoli_App_json_escape(str $s) str {
+func json_escape(str $s) str {
     my str $result = "";
     my int $i = 0;
     my int $len = length($s);
@@ -243,7 +250,7 @@ func Cannoli_App_json_escape(str $s) str {
 }
 
 # Build a simple JSON object from hash
-func Cannoli_App_json_object(scalar $data_ref) str {
+func json_object(scalar $data_ref) str {
     my hash %data = %{$data_ref};
     my str $result = "{";
     my array @k = keys(%data);

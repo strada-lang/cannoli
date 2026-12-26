@@ -2,6 +2,8 @@
 # path normalisation, config comments, session merging and cleanup,
 # template reloading, log rotation, the router rate limiter.
 
+use Cannoli;
+
 my int $g_failed = 0;
 
 func check(int $cond, str $name) void {

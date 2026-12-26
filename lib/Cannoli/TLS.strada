@@ -9,6 +9,8 @@
 
 package Cannoli::TLS;
 
+use Cannoli::Server;
+
 use ssl;
 
 # Listening TLS socket bound to $host ("" / "*" / "::" dual-stack, "0.0.0.0"

@@ -1,5 +1,7 @@
 /* Configuration validation regressions. */
 
+use Cannoli;
+
 func expect_error(str $part, hash %config) int {
     my scalar $errors = Cannoli::Config::validate(\%config);
     foreach my str $error (@{$errors}) {

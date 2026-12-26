@@ -2,6 +2,8 @@
 # fixes made for production use (cookies, templates, middleware, ranges,
 # JSON depth, log escaping, proxy addresses).
 
+use Cannoli;
+
 my int $g_failed = 0;
 
 func check(int $cond, str $name) void {

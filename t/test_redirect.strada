@@ -5,6 +5,8 @@
 #  - headers set on the object (e.g. a login's Set-Cookie) must survive a
 #    redirect; they used to be dropped.
 
+use Cannoli;
+
 func mk() scalar {
     my hash %req = ();
     $req{"method"} = "POST";

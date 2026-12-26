@@ -5,6 +5,8 @@
 
 # t/test_security.strada - Regression tests for Cannoli hardening behavior
 
+use Cannoli;
+
 func test_response_header_injection() int {
     say("Testing response header validation...");
 

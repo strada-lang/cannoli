@@ -26,6 +26,8 @@
 # Run: cd cannoli && make examples && ./build/template_demo
 # Then visit: http://localhost:8080/
 
+use Cannoli;
+
 func main() int {
     # Initialize template directory
     Cannoli::Template::init("examples/templates");

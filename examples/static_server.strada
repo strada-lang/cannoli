@@ -19,6 +19,9 @@
 # Usage: ./static_server [directory] [port]
 
 # Global static server config
+
+use Cannoli;
+
 my scalar $g_static = undef;
 
 func handle_static(hash %req) hash {

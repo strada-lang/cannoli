@@ -16,6 +16,13 @@
 */
 package Cannoli::Http3;
 
+use Cannoli::Http2;
+use Cannoli::Log;
+use Cannoli::Proxy;
+use Cannoli::Request;
+use Cannoli::Response;
+use Cannoli::Server;
+
 # cannoli/src/http3.strada - HTTP/3 (RFC 9114) over QUIC (RFC 9000)
 #
 #   [server]
@@ -798,7 +805,7 @@ static void q3_reap(q3_engine *e) {
 #endif
 }
 
-func Cannoli_Http3_available() int {
+func available() int {
     my scalar $r = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -810,7 +817,7 @@ func Cannoli_Http3_available() int {
 
 # The UDP socket for a QUIC process, bound to host:port with SO_REUSEPORT
 # (so several QUIC processes share the port) and packet-info enabled.
-func Cannoli_Http3_bind(str $host, int $port) int {
+func bind(str $host, int $port) int {
     my scalar $r = -1;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -851,7 +858,7 @@ func Cannoli_Http3_bind(str $host, int $port) int {
 # privilege drop: the listener's pair first (the default), then each
 # vhost's, which GnuTLS picks by SNI. 0 (and a message on stderr) when one
 # does not load.
-func Cannoli_Http3_credentials(str $cert, str $key, scalar $vhosts, str $client_ca = "", str $client_crl = "", int $depth = 1) int {
+func credentials(str $cert, str $key, scalar $vhosts, str $client_ca = "", str $client_crl = "", int $depth = 1) int {
     my int $h = ::cred_new();
     if ($h == 0) { return 0; }
     if (length($client_ca) > 0) {
@@ -877,7 +884,7 @@ func Cannoli_Http3_credentials(str $cert, str $key, scalar $vhosts, str $client_
     return $h;
 }
 
-func Cannoli_Http3_cred_new() int {
+func cred_new() int {
     my scalar $h = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -889,7 +896,7 @@ func Cannoli_Http3_cred_new() int {
 }
 
 # The CAs (and CRLs) client certificates are verified against.
-func Cannoli_Http3_cred_client(int $h, str $ca, str $crl, int $depth) str {
+func cred_client(int $h, str $ca, str $crl, int $depth) str {
     my scalar $err = "";
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -907,7 +914,7 @@ func Cannoli_Http3_cred_client(int $h, str $ca, str $crl, int $depth) str {
     return "" . $err;
 }
 
-func Cannoli_Http3_cred_add(int $h, str $cert, str $key) str {
+func cred_add(int $h, str $cert, str $key) str {
     my scalar $err = "";
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -920,7 +927,7 @@ func Cannoli_Http3_cred_add(int $h, str $cert, str $key) str {
     return "" . $err;
 }
 
-func Cannoli_Http3_free_credentials(int $h) void {
+func free_credentials(int $h) void {
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
         if (strada_to_int(h)) gnutls_certificate_free_credentials((gnutls_certificate_credentials_t)(intptr_t)strada_to_int(h));
@@ -930,7 +937,7 @@ func Cannoli_Http3_free_credentials(int $h) void {
 
 # A unix datagram socket pair for one QUIC slot: the two generations that
 # overlap during a reload pass each other's datagrams over it.
-func Cannoli_Http3_relay_pair() scalar {
+func relay_pair() scalar {
     my scalar $a = -1;
     my scalar $b = -1;
     __C__ {
@@ -948,7 +955,7 @@ func Cannoli_Http3_relay_pair() scalar {
 }
 
 # Engine for one QUIC process (0 on failure).
-func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $idle_ms, int $max_conns, int $client_cert = 0) int {
+func engine(int $fd, int $cred, int $relay, int $max_body, int $idle_ms, int $max_conns, int $client_cert = 0) int {
     my scalar $h = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -974,7 +981,7 @@ func Cannoli_Http3_engine(int $fd, int $cred, int $relay, int $max_body, int $id
 }
 
 # Read every waiting datagram and feed it to its connection.
-func Cannoli_Http3_read(int $h) void {
+func read(int $h) void {
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
         q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
@@ -1042,7 +1049,7 @@ func Cannoli_Http3_read(int $h) void {
 
 # Write what every connection has to send; handle timers; drop finished
 # connections. Returns ms until the next timer (capped at $max_ms).
-func Cannoli_Http3_tick(int $h, int $max_ms) int {
+func tick(int $h, int $max_ms) int {
     my scalar $r = 1000;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -1093,7 +1100,7 @@ func Cannoli_Http3_tick(int $h, int $max_ms) int {
     return $r;
 }
 
-func Cannoli_Http3_connections(int $h) int {
+func connections(int $h) int {
     my scalar $r = 0;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -1105,7 +1112,7 @@ func Cannoli_Http3_connections(int $h) int {
 }
 
 # Tell every connection the server is going away (GOAWAY + close).
-func Cannoli_Http3_shutdown(int $h) void {
+func shutdown(int $h) void {
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
         q3_engine *e = (q3_engine *)(intptr_t)strada_to_int(h);
@@ -1129,7 +1136,7 @@ func Cannoli_Http3_shutdown(int $h) void {
 }
 
 # The next complete request: {"conn", "id", "raw", "error", "peer"} or undef.
-func Cannoli_Http3_next(int $h) scalar {
+func next(int $h) scalar {
     my scalar $conn = 0;
     my scalar $id = -1;
     my scalar $raw = "";
@@ -1201,7 +1208,7 @@ func Cannoli_Http3_next(int $h) scalar {
 
 # Answer a stream. $head: "name: value\r\n" lines; the body is $body, or a
 # part of $file (mapped, so it stays valid until the client acknowledges it).
-func Cannoli_Http3_respond(int $h, int $conn, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
+func respond(int $h, int $conn, int $id, int $status, str $head, str $body, str $file, int $offset, int $len, int $no_body) int {
     my scalar $r = -1;
     __C__ {
 #ifdef CANNOLI_HAVE_HTTP3
@@ -1292,7 +1299,7 @@ func Cannoli_Http3_respond(int $h, int $conn, int $id, int $status, str $head, s
 # lets the requests in flight finish (up to server.shutdown_timeout) and
 # passes datagrams for connections it does not have to the other
 # generation over $relay.
-func Cannoli_Http3_serve(scalar $server_ref, int $fd, int $cred, int $relay) void {
+func serve(scalar $server_ref, int $fd, int $cred, int $relay) void {
     $server_ref->{"loop_mode"} = 1;     # handlers park instead of blocking
     my int $idle_ms = $server_ref->{"keep_alive_timeout"} * 1000;
     if ($idle_ms < 30000) { $idle_ms = 30000; }
@@ -1334,7 +1341,7 @@ func Cannoli_Http3_serve(scalar $server_ref, int $fd, int $cred, int $relay) voi
 }
 
 # One HTTP/3 request, dispatched like an HTTP/1.1 one.
-func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
+func stream_request(scalar $server_ref, int $h, scalar $st) void {
     my int $cid = $st->{"conn"};
     my int $id = $st->{"id"};
     if ($st->{"error"} eq "too_large") {
@@ -1398,7 +1405,7 @@ func Cannoli_Http3_stream_request(scalar $server_ref, int $h, scalar $st) void {
     }
 }
 
-func Cannoli_Http3_respond_res(scalar $server_ref, int $h, int $cid, int $id, scalar $res, int $head_only, str $request_id) void {
+func respond_res(scalar $server_ref, int $h, int $cid, int $id, scalar $res, int $head_only, str $request_id) void {
     Cannoli::Server::finish_headers($server_ref, $res, $request_id);
     my str $body = defined($res->{"body"}) ? ("" . $res->{"body"}) : "";
     my int $status = $res->{"status"} + 0;

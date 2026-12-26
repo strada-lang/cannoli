@@ -16,6 +16,18 @@
 */
 package Cannoli::Edge;
 
+link_lib "crypt";
+
+use Cannoli;
+use Cannoli::Config;
+use Cannoli::Log;
+use Cannoli::Proxy;
+use Cannoli::Request;
+use Cannoli::Response;
+use Cannoli::Server;
+use Cannoli::Static;
+use Cannoli::VMApp;
+
 # cannoli/src/edge.strada - the configurable request pipeline
 #
 # What nginx does in its configuration file, Cannoli does here, in front of
@@ -194,7 +206,7 @@ static int edge_htpasswd_check(const char *pw, const char *hash) {
 # Small helpers
 # ---------------------------------------------------------------------------
 
-func Cannoli_Edge_cidr_match(str $addr, str $net) int {
+func cidr_match(str $addr, str $net) int {
     my scalar $r = 0;
     __C__ {
         char *a = strada_to_str(addr);
@@ -205,7 +217,7 @@ func Cannoli_Edge_cidr_match(str $addr, str $net) int {
     return $r;
 }
 
-func Cannoli_Edge_regex_ok(str $pattern) int {
+func regex_ok(str $pattern) int {
     my scalar $r = 0;
     __C__ {
         char *p = strada_to_str(pattern);
@@ -215,7 +227,7 @@ func Cannoli_Edge_regex_ok(str $pattern) int {
     return $r;
 }
 
-func Cannoli_Edge_password_ok(str $password, str $hash) int {
+func password_ok(str $password, str $hash) int {
     my scalar $r = 0;
     __C__ {
         char *p = strada_to_str(password);
@@ -227,7 +239,7 @@ func Cannoli_Edge_password_ok(str $password, str $hash) int {
 }
 
 # "a b  c" -> ("a", "b", "c")
-func Cannoli_Edge_words(str $s) array {
+func words(str $s) array {
     my array @out = ();
     foreach my str $w (split("[ \\t]+", trim($s))) {
         if (length($w) > 0) { push(@out, $w); }
@@ -236,7 +248,7 @@ func Cannoli_Edge_words(str $s) array {
 }
 
 # "10m" / "30s" / "2h" / "1d" / "500ms" -> milliseconds (plain number = seconds)
-func Cannoli_Edge_duration_ms(str $s) int {
+func duration_ms(str $s) int {
     my str $v = lc(trim($s));
     if ($v =~ /^[0-9]+ms$/) { return int(substr($v, 0, length($v) - 2)); }
     if ($v =~ /^[0-9]+$/) { return int($v) * 1000; }
@@ -251,7 +263,7 @@ func Cannoli_Edge_duration_ms(str $s) int {
     return -1;
 }
 
-func Cannoli_Edge_size_bytes(str $s) int {
+func size_bytes(str $s) int {
     return Cannoli::Log::parse_size($s);
 }
 
@@ -270,12 +282,12 @@ my array @g_loc_keys = ("host", "allow", "deny", "auth_basic", "auth_basic_user_
 my array @g_inherit = ("allow_rules", "auth_realm", "auth_file", "limits", "limit_status", "add_headers", "root", "index",
     "require_client_cert", "client_cert_subject", "client_cert_issuer", "auth_request", "auth_sets");
 
-func Cannoli_Edge_known_key(str $k) int {
+func known_key(str $k) int {
     foreach my str $x (@g_loc_keys) { if ($x eq $k) { return 1; } }
     return 0;
 }
 
-func Cannoli_Edge_new_loc() scalar {
+func new_loc() scalar {
     my hash %l = ();
     $l{"allow_rules"} = [];
     $l{"limits"} = [];
@@ -295,7 +307,7 @@ func Cannoli_Edge_new_loc() scalar {
 # Read the directives of a [location] or [vhost] block into $loc. Errors
 # go to @{$errors} as "file:line: message".
 # "NAME VALUE" -> (NAME, VALUE); "NAME" or 'NAME ""' -> (NAME, "").
-func Cannoli_Edge_name_value(str $v) array {
+func name_value(str $v) array {
     my str $t = trim($v);
     my int $sp = index($t, " ");
     if ($sp < 0) { return ($t, ""); }
@@ -304,7 +316,7 @@ func Cannoli_Edge_name_value(str $v) array {
     return (substr($t, 0, $sp), $val);
 }
 
-func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, str $where) void {
+func read_directives(scalar $loc, scalar $block, scalar $errors, str $where) void {
     foreach my scalar $e (@{$block->{"entries"}}) {
         my str $k = $e->[0];
         my str $v = "" . $e->[1];
@@ -438,7 +450,7 @@ func Cannoli_Edge_read_directives(scalar $loc, scalar $block, scalar $errors, st
 }
 
 # Check the pieces that refer to each other once everything is read.
-func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
+func check_loc(scalar $edge, scalar $loc, scalar $errors) void {
     my str $at = $loc->{"where"} . ": ";
     if ((exists(%{$loc}, "require_client_cert") && $loc->{"require_client_cert"} == 1) || exists(%{$loc}, "client_cert_subject") || exists(%{$loc}, "client_cert_issuer")) {
         if ($edge->{"verify_client"} == 0) { push(@{$errors}, $at . "client certificate rules need ssl.verify_client = optional (or on)"); }
@@ -495,7 +507,7 @@ func Cannoli_Edge_check_loc(scalar $edge, scalar $loc, scalar $errors) void {
 # Turn the configuration's blocks into the structures the pipeline uses.
 # Returns {"edge" => ..., "errors" => [...]}. "edge" is undef when the
 # configuration declares none of these sections.
-func Cannoli_Edge_compile(scalar $config) scalar {
+func compile(scalar $config) scalar {
     my scalar $errors = [];
     my scalar $blocks = exists(%{$config}, "_blocks") ? $config->{"_blocks"} : [];
     my str $file = exists(%{$config}, "_config_file") ? ("" . $config->{"_config_file"}) : "config";
@@ -724,7 +736,7 @@ func Cannoli_Edge_compile(scalar $config) scalar {
     return \%result;
 }
 
-func Cannoli_Edge_clone_loc(scalar $loc) scalar {
+func clone_loc(scalar $loc) scalar {
     my hash %c = %{$loc};
     return \%c;
 }
@@ -732,7 +744,7 @@ func Cannoli_Edge_clone_loc(scalar $loc) scalar {
 # Give each placed location its own copy of its nested ones, which inherit
 # from it (after it has inherited from its vhost): a location placed in two
 # vhosts gets two trees.
-func Cannoli_Edge_nest(scalar $loc) void {
+func nest(scalar $loc) void {
     my array @kids = ();
     foreach my scalar $c (@{$loc->{"children"}}) {
         my scalar $copy = ::clone_loc($c);
@@ -744,7 +756,7 @@ func Cannoli_Edge_nest(scalar $loc) void {
 }
 
 # Every location, nested ones included (global ones and every vhost's).
-func Cannoli_Edge_all_locations(scalar $edge) array {
+func all_locations(scalar $edge) array {
     my array @todo = @{$edge->{"locations"}};
     foreach my scalar $vh (@{$edge->{"vhosts"}}) { foreach my scalar $l (@{$vh->{"locations"}}) { push(@todo, $l); } }
     my array @all = ();
@@ -758,7 +770,7 @@ func Cannoli_Edge_all_locations(scalar $edge) array {
 
 # A location inherits its vhost's access rules, auth, limits, headers,
 # root and index unless it sets its own.
-func Cannoli_Edge_inherit(scalar $loc, scalar $vloc) void {
+func inherit(scalar $loc, scalar $vloc) void {
     foreach my str $k (@g_inherit) {
         if (!exists(%{$vloc}, $k)) { next; }
         my scalar $mine = exists(%{$loc}, $k) ? $loc->{$k} : undef;
@@ -769,7 +781,7 @@ func Cannoli_Edge_inherit(scalar $loc, scalar $vloc) void {
 }
 
 # Validate the configuration's sections (cannoli -t, SIGHUP).
-func Cannoli_Edge_check(scalar $config, scalar $errors) void {
+func check(scalar $config, scalar $errors) void {
     my scalar $r = ::compile($config);
     foreach my str $e (@{$r->{"errors"}}) { push(@{$errors}, $e); }
 }
@@ -781,7 +793,7 @@ func Cannoli_Edge_check(scalar $config, scalar $errors) void {
 # Context for one request: the request, the response once there is one,
 # the captures of the last regex, and resolved map/geo values.
 # Percent-encode everything but unreserved characters (for PEM in a header).
-func Cannoli_Edge_url_escape(str $s) str {
+func url_escape(str $s) str {
     my scalar $out = "";
     __C__ {
         const char *b = ""; size_t bl = 0;
@@ -799,7 +811,7 @@ func Cannoli_Edge_url_escape(str $s) str {
     return "" . $out;
 }
 
-func Cannoli_Edge_ctx(scalar $edge, scalar $req) scalar {
+func ctx(scalar $edge, scalar $req) scalar {
     my hash %ctx = ();
     $ctx{"edge"} = $edge;
     $ctx{"req"} = $req;
@@ -814,7 +826,7 @@ func Cannoli_Edge_ctx(scalar $edge, scalar $req) scalar {
     return \%ctx;
 }
 
-func Cannoli_Edge_host(scalar $req) str {
+func host(scalar $req) str {
     my str $h = Cannoli::Request::get_header($req, "Host");
     if (length($h) == 0) { return ""; }
     if (substr($h, 0, 1) eq "[") {
@@ -826,7 +838,7 @@ func Cannoli_Edge_host(scalar $req) str {
     return lc($h);
 }
 
-func Cannoli_Edge_var(scalar $ctx, str $name) str {
+func var(scalar $ctx, str $name) str {
     my scalar $req = $ctx->{"req"};
     if ($name =~ /^[0-9]$/) {
         my int $n = int($name);
@@ -925,7 +937,7 @@ func Cannoli_Edge_var(scalar $ctx, str $name) str {
     return "";
 }
 
-func Cannoli_Edge_eval_map(scalar $ctx, scalar $m) str {
+func eval_map(scalar $ctx, scalar $m) str {
     my str $src = ::expand($ctx, $m->{"source"});
     if ($m->{"kind"} eq "geo") {
         my str $best = "";
@@ -958,7 +970,7 @@ func Cannoli_Edge_eval_map(scalar $ctx, scalar $m) str {
 }
 
 # "$host:$server_port${uri}x" with variables replaced
-func Cannoli_Edge_expand(scalar $ctx, str $t) str {
+func expand(scalar $ctx, str $t) str {
     if (index($t, "\$") < 0) { return $t; }
     my str $out = "";
     my int $i = 0;
@@ -991,7 +1003,7 @@ func Cannoli_Edge_expand(scalar $ctx, str $t) str {
 # Location selection
 # ---------------------------------------------------------------------------
 
-func Cannoli_Edge_host_matches(str $host, str $name) int {
+func host_matches(str $host, str $name) int {
     my str $n = lc($name);
     if ($n eq $host) { return 1; }
     if (length($n) > 1 && substr($n, 0, 1) eq "~") {
@@ -1015,7 +1027,7 @@ func Cannoli_Edge_host_matches(str $host, str $name) int {
 # vhost claims, when none is the default, gets no vhost: only the global
 # locations and the application (nginx would use the first server block;
 # say default = 1 for that).
-func Cannoli_Edge_pick_vhost(scalar $edge, str $host) scalar {
+func pick_vhost(scalar $edge, str $host) scalar {
     my scalar $vhs = $edge->{"vhosts"};
     if (scalar(@{$vhs}) == 0) { return undef; }
     foreach my scalar $v (@{$vhs}) {
@@ -1028,7 +1040,7 @@ func Cannoli_Edge_pick_vhost(scalar $edge, str $host) scalar {
     return undef;
 }
 
-func Cannoli_Edge_find_location(scalar $ctx, scalar $locs, str $path) scalar {
+func find_location(scalar $ctx, scalar $locs, str $path) scalar {
     return ::find_in($ctx, $locs, $path)->{"loc"};
 }
 
@@ -1039,7 +1051,7 @@ func Cannoli_Edge_find_location(scalar $ctx, scalar $locs, str $path) scalar {
 # in the one that matches); otherwise the longest prefix.
 # Returns {"loc" => location or undef, "final" => 1 when no regex of an
 # outer level may override it}.
-func Cannoli_Edge_find_in(scalar $ctx, scalar $locs, str $path) scalar {
+func find_in(scalar $ctx, scalar $locs, str $path) scalar {
     my scalar $best = undef;
     my int $best_len = -1;
     foreach my scalar $l (@{$locs}) {
@@ -1076,7 +1088,7 @@ func Cannoli_Edge_find_in(scalar $ctx, scalar $locs, str $path) scalar {
     return {"loc" => $best, "final" => 0};
 }
 
-func Cannoli_Edge_select(scalar $ctx) scalar {
+func select(scalar $ctx) scalar {
     my scalar $edge = $ctx->{"edge"};
     my scalar $req = $ctx->{"req"};
     my str $path = "" . $req->{"path"};
@@ -1102,7 +1114,7 @@ func Cannoli_Edge_select(scalar $ctx) scalar {
 # The phases
 # ---------------------------------------------------------------------------
 
-func Cannoli_Edge_access_ok(scalar $loc, str $addr) int {
+func access_ok(scalar $loc, str $addr) int {
     foreach my scalar $r (@{$loc->{"allow_rules"}}) {
         my str $net = $r->[1];
         if ($net eq "all" || ::cidr_match($addr, $net) == 1) {
@@ -1115,7 +1127,7 @@ func Cannoli_Edge_access_ok(scalar $loc, str $addr) int {
 my hash %g_htpasswd = ();
 my hash %g_htpasswd_stamp = ();
 
-func Cannoli_Edge_htpasswd(str $file) scalar {
+func htpasswd(str $file) scalar {
     my str $stamp = Cannoli::VMApp::stamp($file);
     if (exists(%g_htpasswd, $file) && $g_htpasswd_stamp{$file} eq $stamp) { return $g_htpasswd{$file}; }
     my hash %users = ();
@@ -1137,7 +1149,7 @@ func Cannoli_Edge_htpasswd(str $file) scalar {
 }
 
 # The authenticated user, or "" (and the response is a 401).
-func Cannoli_Edge_auth_user(scalar $loc, scalar $req) str {
+func auth_user(scalar $loc, scalar $req) str {
     my str $h = Cannoli::Request::get_header($req, "Authorization");
     if (length($h) < 7 || lc(substr($h, 0, 6)) ne "basic ") { return ""; }
     my str $dec = "";
@@ -1156,13 +1168,13 @@ func Cannoli_Edge_auth_user(scalar $loc, scalar $req) str {
 
 # Leaky bucket per zone and key (nginx's limit_req). 0 = pass, -1 =
 # reject, N > 0 = pass after N ms.
-func Cannoli_Edge_limit(scalar $ctx, scalar $lim) int {
+func limit(scalar $ctx, scalar $lim) int {
     my scalar $z = $ctx->{"edge"}->{"zones"}->{$lim->{"zone"}};
     my str $key = "lr|" . $z->{"name"} . "|" . ::expand($ctx, $z->{"key"});
     return Cannoli::Server::sb_leaky($key, $z->{"rate_per_min"}, $lim->{"burst"});
 }
 
-func Cannoli_Edge_status_page(int $code, str $text) hash {
+func status_page(int $code, str $text) hash {
     my hash %res = ();
     if ($code >= 300 && $code < 400) {
         %res = Cannoli::Response::redirect(::safe_uri($text), 0);
@@ -1180,7 +1192,7 @@ func Cannoli_Edge_status_page(int $code, str $text) hash {
 # A URI with spaces, CR, LF and other control bytes percent-encoded: what
 # a rewrite or try_files builds from variables ($arg_x is decoded) must not
 # be able to end the request line or add headers when it is sent on.
-func Cannoli_Edge_safe_uri(str $u) str {
+func safe_uri(str $u) str {
     if ($u !~ /[\x00-\x20\x7f]/) { return $u; }
     my str $out = "";
     my int $i = 0;
@@ -1195,7 +1207,7 @@ func Cannoli_Edge_safe_uri(str $u) str {
 }
 
 # Apply a new URI (rewrite, try_files fallback): path, query, params.
-func Cannoli_Edge_set_uri(scalar $req, str $raw_uri) void {
+func set_uri(scalar $req, str $raw_uri) void {
     my str $uri = ::safe_uri($raw_uri);
     my int $q = index($uri, "?");
     my str $path = $q >= 0 ? substr($uri, 0, $q) : $uri;
@@ -1211,7 +1223,7 @@ func Cannoli_Edge_set_uri(scalar $req, str $raw_uri) void {
 
 # Run the rewrites. Returns "" (go on), "again" (search the locations
 # again), "break", or "redirect:CODE:URL".
-func Cannoli_Edge_rewrite(scalar $ctx, scalar $loc) str {
+func rewrite(scalar $ctx, scalar $loc) str {
     my scalar $req = $ctx->{"req"};
     my int $changed = 0;
     foreach my scalar $rw (@{$loc->{"rewrites"}}) {
@@ -1242,7 +1254,7 @@ func Cannoli_Edge_rewrite(scalar $ctx, scalar $loc) str {
     return $changed == 1 ? "again" : "";
 }
 
-func Cannoli_Edge_static_srv(scalar $loc, str $root) scalar {
+func static_srv(scalar $loc, str $root) scalar {
     my str $key = "static:" . $root;
     if (exists(%{$loc}, $key)) { return $loc->{$key}; }
     my scalar $srv = Cannoli::Static::new();
@@ -1255,7 +1267,7 @@ func Cannoli_Edge_static_srv(scalar $loc, str $root) scalar {
 }
 
 # The file (under root) that a try_files candidate names, or "".
-func Cannoli_Edge_try_candidate(str $root, str $cand) str {
+func try_candidate(str $root, str $cand) str {
     my str $p = Cannoli::Request::normalize_path(length($cand) > 0 && substr($cand, 0, 1) eq "/" ? $cand : "/" . $cand);
     if (substr($cand, length($cand) - 1, 1) eq "/") {
         return core::is_dir($root . $p) ? $p : "";
@@ -1265,7 +1277,7 @@ func Cannoli_Edge_try_candidate(str $root, str $cand) str {
 
 # try_files for a location whose handler is not static: {} = go on (with
 # $uri set to the file found), {"res"} = answer, {"again"} = search again.
-func Cannoli_Edge_try_files_only(scalar $ctx, scalar $loc) scalar {
+func try_files_only(scalar $ctx, scalar $loc) scalar {
     my scalar $req = $ctx->{"req"};
     my str $root = ::expand($ctx, "" . (exists(%{$loc}, "alias") ? $loc->{"alias"} : $loc->{"root"}));
     my scalar $tf = $loc->{"try_files"};
@@ -1289,7 +1301,7 @@ func Cannoli_Edge_try_files_only(scalar $ctx, scalar $loc) scalar {
 }
 
 # The handler phase for a location that serves files from root.
-func Cannoli_Edge_serve_static(scalar $ctx, scalar $loc) scalar {
+func serve_static(scalar $ctx, scalar $loc) scalar {
     my scalar $req = $ctx->{"req"};
     my str $root = ::expand($ctx, "" . $loc->{"root"});
     my str $path = "" . $req->{"path"};
@@ -1345,7 +1357,7 @@ func Cannoli_Edge_serve_static(scalar $ctx, scalar $loc) scalar {
 }
 
 # Load a location's library once (compiled .so, or .strada for the VM).
-func Cannoli_Edge_location_lib(scalar $loc) scalar {
+func location_lib(scalar $loc) scalar {
     if (exists(%{$loc}, "_lib")) { return $loc->{"_lib"}; }
     my str $spec = "" . $loc->{"library"};
     my str $path = $spec;
@@ -1368,7 +1380,7 @@ func Cannoli_Edge_location_lib(scalar $loc) scalar {
 }
 
 # Load every location library at startup (in the master, before fork).
-func Cannoli_Edge_preload(scalar $edge) int {
+func preload(scalar $edge) int {
     my int $failed = 0;
     foreach my scalar $l (::all_locations($edge)) {
         if (exists(%{$l}, "library")) {
@@ -1387,7 +1399,7 @@ func Cannoli_Edge_preload(scalar $edge) int {
 # response phase (add_header, logging) needs.
 # require_client_cert / client_cert_subject / client_cert_issuer: 1 if the
 # request may go on.
-func Cannoli_Edge_client_cert_ok(scalar $loc, scalar $req) int {
+func client_cert_ok(scalar $loc, scalar $req) int {
     my int $need = (exists(%{$loc}, "require_client_cert") && $loc->{"require_client_cert"} == 1) ? 1 : 0;
     my int $match = (exists(%{$loc}, "client_cert_subject") || exists(%{$loc}, "client_cert_issuer")) ? 1 : 0;
     if ($need == 0 && $match == 0) { return 1; }
@@ -1404,7 +1416,7 @@ func Cannoli_Edge_client_cert_ok(scalar $loc, scalar $req) int {
 # request go on, setting the auth_request_set variables from the answer;
 # 401 and 403 are passed to the client (with WWW-Authenticate); anything
 # else is a 500. Returns undef (go on) or the response.
-func Cannoli_Edge_auth_request(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
+func auth_request(scalar $server_ref, scalar $ctx, scalar $loc) scalar {
     my scalar $req = $ctx->{"req"};
     my str $uri = ::expand($ctx, "" . $loc->{"auth_request"});
     my hash %sub = %{$req};
@@ -1455,7 +1467,7 @@ func Cannoli_Edge_auth_request(scalar $server_ref, scalar $ctx, scalar $loc) sca
     return {"res" => \%r500};
 }
 
-func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $ctx) scalar {
+func handle(scalar $server_ref, scalar $edge, scalar $req, scalar $ctx) scalar {
     my int $rounds = 0;
     while (1) {
         $rounds = $rounds + 1;
@@ -1566,7 +1578,7 @@ func Cannoli_Edge_handle(scalar $server_ref, scalar $edge, scalar $req, scalar $
 }
 
 # Response phase: add_header (on every response, as nginx's "always").
-func Cannoli_Edge_finish(scalar $ctx, scalar $res) hash {
+func finish(scalar $ctx, scalar $res) hash {
     if (!defined($ctx)) { return %{$res}; }
     my scalar $loc = $ctx->{"loc"};
     if (!defined($loc)) { return %{$res}; }
@@ -1585,7 +1597,7 @@ func Cannoli_Edge_finish(scalar $ctx, scalar $res) hash {
 # Access log format ([log] format = '...')
 # ---------------------------------------------------------------------------
 
-func Cannoli_Edge_log_line(str $format, scalar $edge, scalar $req, scalar $res, int $ms, scalar $ctx) str {
+func log_line(str $format, scalar $edge, scalar $req, scalar $res, int $ms, scalar $ctx) str {
     my scalar $c = $ctx;
     if (!defined($c)) { $c = ::ctx(defined($edge) ? $edge : {"maps" => {}}, $req); }
     $c->{"res"} = $res;

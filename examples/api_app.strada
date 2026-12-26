@@ -20,6 +20,9 @@
 # Demonstrates building a JSON API with Cannoli
 
 # Simulated database (in-memory)
+
+use Cannoli;
+
 my hash %users = ();
 my int $next_id = 1;
 

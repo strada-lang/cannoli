@@ -19,7 +19,8 @@
 #
 # A minimal Cannoli application demonstrating basic routing
 
-# Include the Cannoli framework (when built, all modules are combined)
+# The framework: strada -L lib examples/hello_app.strada -o hello_app
+use Cannoli;
 
 func main() int {
     # Create a new application

@@ -1,6 +1,8 @@
 # t/test_template_objects.strada - templates read fields of blessed objects
 # (ref() is the class name for those; the engine checks reftype()).
 
+use Cannoli;
+
 func make_obj(str $name, str $email) scalar {
     my hash %h = ("name" => $name, "email" => $email, "tags" => [{"t" => "a"}, {"t" => "b"}]);
     return bless(\%h, "Test::Person");

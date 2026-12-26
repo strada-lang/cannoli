@@ -38,7 +38,7 @@ package Cannoli::Validation;
 # ============================================================
 
 # Check if value is present (not empty)
-func Cannoli_Validation_required(scalar $value) int {
+func required(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -50,7 +50,7 @@ func Cannoli_Validation_required(scalar $value) int {
 }
 
 # Check if value is a valid Cannoli::Validation::email(basic check)
-func Cannoli_Validation_email(scalar $value) int {
+func email(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -103,7 +103,7 @@ func Cannoli_Validation_email(scalar $value) int {
 }
 
 # Check minimum length
-func Cannoli_Validation_min_length(scalar $value, int $min) int {
+func min_length(scalar $value, int $min) int {
     if (!defined($value)) {
         return 0;
     }
@@ -112,7 +112,7 @@ func Cannoli_Validation_min_length(scalar $value, int $min) int {
 }
 
 # Check maximum length
-func Cannoli_Validation_max_length(scalar $value, int $max) int {
+func max_length(scalar $value, int $max) int {
     if (!defined($value)) {
         return 1;  # Undefined values pass max_length
     }
@@ -121,7 +121,7 @@ func Cannoli_Validation_max_length(scalar $value, int $max) int {
 }
 
 # Check if value is Cannoli::Validation::numeric(integer or decimal)
-func Cannoli_Validation_numeric(scalar $value) int {
+func numeric(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -159,7 +159,7 @@ func Cannoli_Validation_numeric(scalar $value) int {
 }
 
 # Check if value is an integer
-func Cannoli_Validation_integer(scalar $value) int {
+func integer(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -192,7 +192,7 @@ func Cannoli_Validation_integer(scalar $value) int {
 }
 
 # Check if value matches a regex pattern
-func Cannoli_Validation_regex(scalar $value, str $pattern) int {
+func regex(scalar $value, str $pattern) int {
     if (!defined($value)) {
         return 0;
     }
@@ -204,7 +204,7 @@ func Cannoli_Validation_regex(scalar $value, str $pattern) int {
 }
 
 # Check if value is in a list of allowed values
-func Cannoli_Validation_in(scalar $value, scalar $allowed) int {
+func in(scalar $value, scalar $allowed) int {
     if (!defined($value)) {
         return 0;
     }
@@ -224,7 +224,7 @@ func Cannoli_Validation_in(scalar $value, scalar $allowed) int {
 }
 
 # Check minimum value (numeric)
-func Cannoli_Validation_min(scalar $value, num $min) int {
+func min(scalar $value, num $min) int {
     if (!::numeric($value)) {
         return 0;
     }
@@ -233,7 +233,7 @@ func Cannoli_Validation_min(scalar $value, num $min) int {
 }
 
 # Check maximum value (numeric)
-func Cannoli_Validation_max(scalar $value, num $max) int {
+func max(scalar $value, num $max) int {
     if (!::numeric($value)) {
         return 0;
     }
@@ -242,7 +242,7 @@ func Cannoli_Validation_max(scalar $value, num $max) int {
 }
 
 # Check if value equals another value
-func Cannoli_Validation_equals(scalar $value, scalar $other) int {
+func equals(scalar $value, scalar $other) int {
     if (!defined($value) || !defined($other)) {
         return 0;
     }
@@ -252,7 +252,7 @@ func Cannoli_Validation_equals(scalar $value, scalar $other) int {
 }
 
 # Check if value is alphanumeric only
-func Cannoli_Validation_alphanumeric(scalar $value) int {
+func alphanumeric(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -278,7 +278,7 @@ func Cannoli_Validation_alphanumeric(scalar $value) int {
 }
 
 # Check if value looks like a URL
-func Cannoli_Validation_url(scalar $value) int {
+func url(scalar $value) int {
     if (!defined($value)) {
         return 0;
     }
@@ -308,7 +308,7 @@ func Cannoli_Validation_url(scalar $value) int {
 # ============================================================
 
 # Create a new validator
-func Cannoli_Validation_new() scalar {
+func new() scalar {
     my hash %validator = ();
     $validator{"rules"} = [];
     $validator{"errors"} = {};
@@ -318,7 +318,7 @@ func Cannoli_Validation_new() scalar {
 
 # Add a validation rule
 # Rules: required, email, min_length, max_length, numeric, integer, regex, in, min, max, alphanumeric, url
-func Cannoli_Validation_add(scalar $v, str $field, scalar $value, str $rule, scalar $param) void {
+func add(scalar $v, str $field, scalar $value, str $rule, scalar $param) void {
     my hash %entry = ();
     $entry{"field"} = $field;
     $entry{"value"} = $value;
@@ -328,7 +328,7 @@ func Cannoli_Validation_add(scalar $v, str $field, scalar $value, str $rule, sca
 }
 
 # Run validation
-func Cannoli_Validation_validate(scalar $v) int {
+func validate(scalar $v) int {
     my scalar $rules = $v->{"rules"};
     $v->{"errors"} = {};
     my scalar $errors = $v->{"errors"};
@@ -430,17 +430,17 @@ func Cannoli_Validation_validate(scalar $v) int {
 }
 
 # Get validation Cannoli::Validation::errors(hash of field => error message)
-func Cannoli_Validation_errors(scalar $v) scalar {
+func errors(scalar $v) scalar {
     return $v->{"errors"};
 }
 
 # Check if validation passed
-func Cannoli_Validation_is_valid(scalar $v) int {
+func is_valid(scalar $v) int {
     return $v->{"valid"};
 }
 
 # Get error for a specific field
-func Cannoli_Validation_error(scalar $v, str $field) str {
+func error(scalar $v, str $field) str {
     my scalar $errors = $v->{"errors"};
     if (exists(%{$errors}, $field)) {
         return $errors->{$field};
@@ -455,7 +455,7 @@ func Cannoli_Validation_error(scalar $v, str $field) str {
 # Create validator from a rules hash
 # rules format: { "field" => ["rule1", "rule2:param", ...] }
 # e.g.: { "email" => ["required", "email"], "age" => ["required", "integer", "min:18"] }
-func Cannoli_Validation_from_rules(scalar $params, scalar $rules) scalar {
+func from_rules(scalar $params, scalar $rules) scalar {
     my scalar $v = ::new();
 
     my array @fields = keys(%{$rules});

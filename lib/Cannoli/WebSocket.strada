@@ -16,18 +16,21 @@
 */
 package Cannoli::WebSocket;
 
+use Cannoli::Request;
+use Cannoli::TLS;
+
 
 # cannoli/src/websocket.strada - Basic WebSocket support
 #
 # Provides handshake helpers and simple frame send/receive utilities.
 
 # WebSocket GUID for Sec-WebSocket-Accept
-func Cannoli_WebSocket_guid() str {
+func guid() str {
     return "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 }
 
 # Check if request looks like a WebSocket upgrade
-func Cannoli_WebSocket_is_upgrade_request(scalar $req) int {
+func is_upgrade_request(scalar $req) int {
     my str $method = $req->{"method"};
     if ($method ne "GET") {
         return 0;
@@ -90,7 +93,7 @@ static int cannoli_ws_utf8_ok(const unsigned char *s, size_t n) {
 }
 }
 
-func Cannoli_WebSocket_unmask(str $data, int $m0, int $m1, int $m2, int $m3) str {
+func unmask(str $data, int $m0, int $m1, int $m2, int $m3) str {
     my str $out = "";
     __C__ {
         out = cannoli_ws_unmask(data, strada_to_int(m0), strada_to_int(m1), strada_to_int(m2), strada_to_int(m3));
@@ -98,7 +101,7 @@ func Cannoli_WebSocket_unmask(str $data, int $m0, int $m1, int $m2, int $m3) str
     return $out;
 }
 
-func Cannoli_WebSocket_valid_utf8(str $data) int {
+func valid_utf8(str $data) int {
     my scalar $ok = 0;
     __C__ {
         size_t n = 0;
@@ -116,7 +119,7 @@ func Cannoli_WebSocket_valid_utf8(str $data) int {
 # Origin check for the upgrade request. $allowed: "" = same origin as the
 # Host header (requests without Origin -- non-browser clients -- pass),
 # "*" = any, else a comma-separated list of exact origins.
-func Cannoli_WebSocket_origin_allowed(str $origin, str $host, str $allowed) int {
+func origin_allowed(str $origin, str $host, str $allowed) int {
     if (length($origin) == 0 || $allowed eq "*") { return 1; }
     if (length($allowed) == 0) {
         my int $sep = index($origin, "://");
@@ -138,7 +141,7 @@ func Cannoli_WebSocket_origin_allowed(str $origin, str $host, str $allowed) int 
 }
 
 # Create a WebSocket connection from a request hash
-func Cannoli_WebSocket_from_request(scalar $req) scalar {
+func from_request(scalar $req) scalar {
     my hash %ws = ();
 
     # bytes the client sent right after the upgrade request
@@ -163,7 +166,7 @@ func Cannoli_WebSocket_from_request(scalar $req) scalar {
 }
 
 # Perform WebSocket handshake and return ws handle (undef on failure)
-func Cannoli_WebSocket_accept(scalar $req, str $protocol = "") scalar {
+func accept(scalar $req, str $protocol = "") scalar {
     if (::is_upgrade_request($req) == 0) {
         return undef;
     }
@@ -203,29 +206,29 @@ func Cannoli_WebSocket_accept(scalar $req, str $protocol = "") scalar {
 }
 
 # Send a text message (opcode 1)
-func Cannoli_WebSocket_send_text(scalar $ws, str $payload) int {
+func send_text(scalar $ws, str $payload) int {
     return ::send_frame($ws, 1, $payload);
 }
 
 # Send a binary message (opcode 2)
-func Cannoli_WebSocket_send_binary(scalar $ws, str $payload) int {
+func send_binary(scalar $ws, str $payload) int {
     return ::send_frame($ws, 2, $payload);
 }
 
 # Send ping (opcode 9); control payloads are limited to 125 bytes
-func Cannoli_WebSocket_send_ping(scalar $ws, str $payload) int {
+func send_ping(scalar $ws, str $payload) int {
     if (core::byte_length($payload) > 125) { return -1; }
     return ::send_frame($ws, 9, $payload);
 }
 
 # Send pong (opcode 10)
-func Cannoli_WebSocket_send_pong(scalar $ws, str $payload) int {
+func send_pong(scalar $ws, str $payload) int {
     if (core::byte_length($payload) > 125) { return -1; }
     return ::send_frame($ws, 10, $payload);
 }
 
 # Cut $s to at most $max bytes without splitting a UTF-8 character.
-func Cannoli_WebSocket_utf8_truncate(str $s, int $max) str {
+func utf8_truncate(str $s, int $max) str {
     if (core::byte_length($s) <= $max) { return $s; }
     my int $n = $max;
     # step back over continuation bytes (10xxxxxx) to a character start
@@ -236,7 +239,7 @@ func Cannoli_WebSocket_utf8_truncate(str $s, int $max) str {
 }
 
 # Send close frame (opcode 8), once
-func Cannoli_WebSocket_send_close(scalar $ws, int $code, str $reason) int {
+func send_close(scalar $ws, int $code, str $reason) int {
     if ($ws->{"close_sent"} == 1) { return 0; }
     my str $payload = "";
     if ($code > 0) {
@@ -250,14 +253,14 @@ func Cannoli_WebSocket_send_close(scalar $ws, int $code, str $reason) int {
 # Close the WebSocket: send a close frame and stop using the connection.
 # The server closes the socket itself once the handler returns (closing it
 # here as well would close -- for TLS, free -- it twice).
-func Cannoli_WebSocket_close(scalar $ws, int $code, str $reason) void {
+func close(scalar $ws, int $code, str $reason) void {
     ::send_close($ws, $code, $reason);
     ::close_socket($ws);
 }
 
 # Protocol violation: close with $code (1002 protocol error, 1007 bad
 # UTF-8, 1009 too big) and report end of stream.
-func Cannoli_WebSocket_fail(scalar $ws, int $code) scalar {
+func fail(scalar $ws, int $code) scalar {
     $ws->{"close_code"} = $code;
     ::close($ws, $code, "");
     return undef;
@@ -267,7 +270,7 @@ func Cannoli_WebSocket_fail(scalar $ws, int $code) scalar {
 # EOF or a protocol violation (RFC 6455 5.2-5.5: client frames must be
 # masked, RSV bits clear, control frames short and unfragmented, lengths
 # within max_message).
-func Cannoli_WebSocket_recv_frame(scalar $ws) scalar {
+func recv_frame(scalar $ws) scalar {
     if ($ws->{"closed"} == 1) { return undef; }
     if (!defined($ws->{"max_message"}) || $ws->{"max_message"} <= 0) { $ws->{"max_message"} = 1048576; }
     if (::ensure_bytes($ws, 2) == 0) {
@@ -354,7 +357,7 @@ func Cannoli_WebSocket_recv_frame(scalar $ws) scalar {
 # Answers pings, ignores pongs, reassembles fragments, validates UTF-8 in
 # text, and completes the close handshake. Returns undef once the
 # connection is closed ($ws->{"close_code"} holds the peer's/our code).
-func Cannoli_WebSocket_recv_message(scalar $ws) scalar {
+func recv_message(scalar $ws) scalar {
     my str $data = "";
     my int $msg_opcode = 0;
     while (1) {
@@ -404,7 +407,7 @@ func Cannoli_WebSocket_recv_message(scalar $ws) scalar {
 # Internal helpers (binary/frame building)
 # ============================================================
 
-func Cannoli_WebSocket_send_frame(scalar $ws, int $opcode, str $payload) int {
+func send_frame(scalar $ws, int $opcode, str $payload) int {
     if ($ws->{"closed"} == 1) { return -1; }
     my int $len = core::byte_length($payload);
     my int $byte1 = 128 + ($opcode % 16);
@@ -421,11 +424,11 @@ func Cannoli_WebSocket_send_frame(scalar $ws, int $opcode, str $payload) int {
     return ::write_ws($ws, $header . $payload);
 }
 
-func Cannoli_WebSocket_pack_u16(int $value) str {
+func pack_u16(int $value) str {
     return core::pack("n", $value);
 }
 
-func Cannoli_WebSocket_pack_u64(num $value) str {
+func pack_u64(num $value) str {
     my num $len = $value;
     my int $high = math::floor($len / 4294967296);
     my int $low = $len - ($high * 4294967296);
@@ -433,7 +436,7 @@ func Cannoli_WebSocket_pack_u64(num $value) str {
 }
 
 # Write all of $data (parks the task in loop workers).
-func Cannoli_WebSocket_write_ws(scalar $ws, str $data) int {
+func write_ws(scalar $ws, str $data) int {
     if ($ws->{"_ssl"} == 1) {
         return Cannoli::TLS::write_all($ws->{"_ssl_conn"}, $data);
     }
@@ -445,7 +448,7 @@ func Cannoli_WebSocket_write_ws(scalar $ws, str $data) int {
 
 # Stop reading/writing. Plain sockets are shut down so the peer sees EOF
 # right away; the server closes (and frees) the connection afterwards.
-func Cannoli_WebSocket_close_socket(scalar $ws) void {
+func close_socket(scalar $ws) void {
     if ($ws->{"closed"} == 1) { return; }
     $ws->{"closed"} = 1;
     if ($ws->{"_ssl"} != 1 && defined($ws->{"_client"})) {
@@ -453,7 +456,7 @@ func Cannoli_WebSocket_close_socket(scalar $ws) void {
     }
 }
 
-func Cannoli_WebSocket_write_response(scalar $req, str $data) int {
+func write_response(scalar $req, str $data) int {
     if (exists(%{$req}, "_ssl") && $req->{"_ssl"} == 1) {
         return Cannoli::TLS::write_all($req->{"_ssl_conn"}, $data);
     }
@@ -461,7 +464,7 @@ func Cannoli_WebSocket_write_response(scalar $req, str $data) int {
 }
 
 # Read up to $len bytes, waiting as long as it takes (WebSockets idle).
-func Cannoli_WebSocket_read_ws(scalar $ws, int $len) str {
+func read_ws(scalar $ws, int $len) str {
     if ($ws->{"_ssl"} == 1) {
         my int $ssl_conn = $ws->{"_ssl_conn"};
         # WebSockets may idle: wait as long as it takes (re-poll each minute)
@@ -480,7 +483,7 @@ func Cannoli_WebSocket_read_ws(scalar $ws, int $len) str {
     return defined($d) ? $d : "";
 }
 
-func Cannoli_WebSocket_ensure_bytes(scalar $ws, int $needed) int {
+func ensure_bytes(scalar $ws, int $needed) int {
     my str $buffer = $ws->{"_buffer"};
     while (core::byte_length($buffer) < $needed) {
         my str $chunk = ::read_ws($ws, 65536);
@@ -494,7 +497,7 @@ func Cannoli_WebSocket_ensure_bytes(scalar $ws, int $needed) int {
     return 1;
 }
 
-func Cannoli_WebSocket_make_accept(str $key) str {
+func make_accept(str $key) str {
     my str $digest = ::sha1_bin($key . ::guid());
     return core::base64_encode($digest);
 }
@@ -503,7 +506,7 @@ func Cannoli_WebSocket_make_accept(str $key) str {
 # SHA1 implementation (pure Strada, uses arithmetic-only bit ops)
 # ============================================================
 
-func Cannoli_WebSocket_sha1_bin(str $data) str {
+func sha1_bin(str $data) str {
     my int $len = core::byte_length($data);
     my array @bytes = ();
 
@@ -617,7 +620,7 @@ func Cannoli_WebSocket_sha1_bin(str $data) str {
     return $out;
 }
 
-func Cannoli_WebSocket_add32(int ...@vals) int {
+func add32(int ...@vals) int {
     my num $sum = 0;
     my int $i = 0;
     while ($i < scalar(@vals)) {
@@ -627,7 +630,7 @@ func Cannoli_WebSocket_add32(int ...@vals) int {
     return ::u32($sum);
 }
 
-func Cannoli_WebSocket_u32(num $value) int {
+func u32(num $value) int {
     my num $mod = 4294967296;
     my num $div = $value / $mod;
     my int $q = math::floor($div);
@@ -638,7 +641,7 @@ func Cannoli_WebSocket_u32(num $value) int {
     return $res;
 }
 
-func Cannoli_WebSocket_pow2(int $n) num {
+func pow2(int $n) num {
     my num $v = 1;
     my int $i = 0;
     while ($i < $n) {
@@ -648,7 +651,7 @@ func Cannoli_WebSocket_pow2(int $n) num {
     return $v;
 }
 
-func Cannoli_WebSocket_rol32(int $value, int $bits) int {
+func rol32(int $value, int $bits) int {
     my int $shift = $bits % 32;
     if ($shift == 0) {
         return ::u32($value);
@@ -660,7 +663,7 @@ func Cannoli_WebSocket_rol32(int $value, int $bits) int {
     return ::u32($left + $right);
 }
 
-func Cannoli_WebSocket_and32(int $a, int $b) int {
+func and32(int $a, int $b) int {
     my int $aa = ::u32($a);
     my int $bb = ::u32($b);
     my int $result = 0;
@@ -680,7 +683,7 @@ func Cannoli_WebSocket_and32(int $a, int $b) int {
     return $result;
 }
 
-func Cannoli_WebSocket_or32(int $a, int $b) int {
+func or32(int $a, int $b) int {
     my int $aa = ::u32($a);
     my int $bb = ::u32($b);
     my int $result = 0;
@@ -700,7 +703,7 @@ func Cannoli_WebSocket_or32(int $a, int $b) int {
     return $result;
 }
 
-func Cannoli_WebSocket_xor32(int $a, int $b) int {
+func xor32(int $a, int $b) int {
     my int $aa = ::u32($a);
     my int $bb = ::u32($b);
     my int $result = 0;
@@ -721,11 +724,11 @@ func Cannoli_WebSocket_xor32(int $a, int $b) int {
     return $result;
 }
 
-func Cannoli_WebSocket_not32(int $a) int {
+func not32(int $a) int {
     return ::u32(4294967295 - ::u32($a));
 }
 
-func Cannoli_WebSocket_xor8(int $a, int $b) int {
+func xor8(int $a, int $b) int {
     my int $aa = $a % 256;
     my int $bb = $b % 256;
     my int $result = 0;

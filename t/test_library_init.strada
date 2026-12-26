@@ -6,6 +6,8 @@
 # dispatch was loaded anyway. This builds a tiny library whose init fails
 # when its config is "fail" and checks the server only loads it otherwise.
 
+use Cannoli;
+
 func build_lib(str $dir) str {
     my str $src = $dir . "/initlib.strada";
     core::spew($src, "func cannoli_init(str $config) int {\n    if ($config eq \"fail\") { return 0; }\n    return 1;\n}\nfunc cannoli_dispatch(scalar $c) str { return \"\"; }\n");

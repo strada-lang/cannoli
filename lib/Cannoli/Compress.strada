@@ -23,7 +23,9 @@
 # Compile with:
 #   ./strada myapp.strada -lz
 
-package compress;
+package Cannoli::Compress;
+
+link_lib "z";
 
 # C includes
 __C__ {

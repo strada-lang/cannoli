@@ -17,6 +17,8 @@
 
 # t/test_request.strada - Test HTTP request parsing
 
+use Cannoli;
+
 func test_parse_simple() int {
     say("Testing simple GET request...");
 

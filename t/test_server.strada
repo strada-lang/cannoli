@@ -17,6 +17,8 @@
 
 # t/test_server.strada - Test server connection behavior
 
+use Cannoli;
+
 func test_http11_keep_alive_default() int {
     say("Testing HTTP/1.1 keep-alive in normal server mode...");
 

@@ -1,11 +1,11 @@
 #!/bin/bash
-# The Perl dispatch library (lib/perl): request and response through the
+# The Perl dispatch library (contrib/perl): request and response through the
 # embedded interpreter, binary safety, errors, exit(), cookies, memory.
-# Skipped when lib/perl/cannoli_perl.so has not been built (cd lib/perl && make).
+# Skipped when contrib/perl/cannoli_perl.so has not been built (cd contrib/perl && make).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ROOT/cannoli}"
-LIB="${PERL_LIB:-$ROOT/lib/perl/cannoli_perl.so}"
-[ -f "$LIB" ] || { echo "SKIP: $LIB not built (cd lib/perl && make)"; exit 0; }
+LIB="${PERL_LIB:-$ROOT/contrib/perl/cannoli_perl.so}"
+[ -f "$LIB" ] || { echo "SKIP: $LIB not built (cd contrib/perl && make)"; exit 0; }
 for tool in curl python3 xxd; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
 P=$(( 20000 + RANDOM % 20000 ))
 S="$(mktemp -d)"

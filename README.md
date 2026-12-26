@@ -371,9 +371,29 @@ Strada flattens a hash argument into its keys and values, as Perl does.
 (Before Strada's 2026-12-12 argument rules these functions took the hash
 itself.)
 
+### As a package
+
+A program can have the server built in. Install the framework with
+[pacco](https://strada-lang.org/packages.html), then compile the program as
+usual; the result is one executable that is its own web server:
+
+```bash
+pacco add cannoli
+strada -L pacco_modules app.strada -o app
+./app -p 8080
+```
+
+(From a checkout of this repository: `strada -L lib app.strada -o app`.)
+OpenSSL and zlib must be installed. HTTP/2, HTTP/3 and brotli are left out
+unless the program is compiled with their flags (see `config.mk` after
+`./configure`). pacco installs the modules only; the `cannoli` command comes
+from `make install`.
+
 ### Simple Application
 
 ```strada
+use Cannoli;
+
 func handle_home(hash %req) hash {
     return Cannoli::Response::html(200, "<h1>Hello!</h1>");
 }
@@ -392,6 +412,8 @@ server's command-line options: `-p/--port`, `-h/--host`, `-w/--workers`,
 ### REST API
 
 ```strada
+use Cannoli;
+
 func list_users(hash %req) hash {
     return Cannoli::Response::json(200, "[{\"id\":1,\"name\":\"Alice\"}]");
 }
@@ -1019,11 +1041,11 @@ What is different from a compiled library:
 
 ### Perl handlers
 
-`lib/perl` embeds a Perl interpreter (`cd lib/perl && make`, then
+`contrib/perl` embeds a Perl interpreter (`cd contrib/perl && make`, then
 `make test`):
 
 ```bash
-./cannoli --library "./lib/perl/cannoli_perl.so:script=app.pl;handler=MyApp::handle"
+./cannoli --library "./contrib/perl/cannoli_perl.so:script=app.pl;handler=MyApp::handle"
 ```
 
 ```perl
@@ -1037,7 +1059,7 @@ sub child_init { }                         # optional: runs once in each worker 
 1;
 ```
 
-See `lib/perl/README.md`.
+See `contrib/perl/README.md`.
 
 ## Long-lived handlers and worker recycling
 

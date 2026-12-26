@@ -17,6 +17,29 @@
 
 package Cannoli;
 
+use Cannoli::App;
+use Cannoli::CGI;
+use Cannoli::Compress;
+use Cannoli::Config;
+use Cannoli::Edge;
+use Cannoli::FastCGI;
+use Cannoli::Http2;
+use Cannoli::Http3;
+use Cannoli::Log;
+use Cannoli::Mime;
+use Cannoli::Proxy;
+use Cannoli::Request;
+use Cannoli::Response;
+use Cannoli::Router;
+use Cannoli::Server;
+use Cannoli::Session;
+use Cannoli::Static;
+use Cannoli::TLS;
+use Cannoli::Template;
+use Cannoli::VMApp;
+use Cannoli::Validation;
+use Cannoli::WebSocket;
+
 
 # cannoli_obj.strada - Request/Response object for Strada handlers
 #
@@ -36,7 +59,7 @@ package Cannoli;
 # Methods are defined on the Cannoli object package
 
 # Constructor - create from request hash
-func Cannoli_new(scalar $req) scalar {
+func new(scalar $req) scalar {
     my hash %self = ();
 
     # Request data
@@ -107,70 +130,70 @@ func Cannoli_new(scalar $req) scalar {
 # Path of the file holding the request body, when the server was told not
 # to load large bodies into memory (server.body_in_memory = 0); "" when the
 # body is in $c->body(). The file is removed after the request.
-func Cannoli_body_file(scalar $self) str {
+func body_file(scalar $self) str {
     if (exists(%{$self}, "_body_file")) { return "" . $self->{"_body_file"}; }
     return "";
 }
 
 # Escape text for HTML (& < > " '), as a method: interpreted applications
 # reach Cannoli only through $c.
-func Cannoli_html_escape(scalar $self, str $text) str {
+func html_escape(scalar $self, str $text) str {
     return Cannoli::Response::html_escape($text);
 }
 
 # Under CGI, the URL of the script itself (/cgi-bin/app.cgi): prefix it to
 # links back into the application. "" in every other mode.
-func Cannoli_script_name(scalar $self) str {
+func script_name(scalar $self) str {
     if (exists(%{$self}, "_script_name")) { return "" . $self->{"_script_name"}; }
     return "";
 }
 
-func Cannoli_method(scalar $self) str {
+func method(scalar $self) str {
     return $self->{"_method"};
 }
 
-func Cannoli_path(scalar $self) str {
+func path(scalar $self) str {
     return $self->{"_path"};
 }
 
 # The client certificate (ssl.verify_client = optional or on).
 # client_cert_verify(): "SUCCESS", "FAILED:reason" or "NONE".
-func Cannoli_client_cert_verify(scalar $self) str {
+func client_cert_verify(scalar $self) str {
     if (!exists(%{$self}, "_ssl_client")) { return "NONE"; }
     return "" . $self->{"_ssl_client"}->{"verify"};
 }
-func Cannoli_client_cert_field(scalar $self, str $f) str {
+func client_cert_field(scalar $self, str $f) str {
     if (!exists(%{$self}, "_ssl_client")) { return ""; }
     my scalar $ci = $self->{"_ssl_client"};
     return exists(%{$ci}, $f) ? ("" . $ci->{$f}) : "";
 }
-func Cannoli_client_cert_subject(scalar $self) str { return Cannoli::client_cert_field($self, "s_dn"); }
-func Cannoli_client_cert_issuer(scalar $self) str { return Cannoli::client_cert_field($self, "i_dn"); }
-func Cannoli_client_cert_serial(scalar $self) str { return Cannoli::client_cert_field($self, "serial"); }
-func Cannoli_client_cert_fingerprint(scalar $self) str { return Cannoli::client_cert_field($self, "fingerprint_sha256"); }
-func Cannoli_client_cert_pem(scalar $self) str { return Cannoli::client_cert_field($self, "cert"); }
+func client_cert_subject(scalar $self) str { return Cannoli::client_cert_field($self, "s_dn"); }
+func client_cert_issuer(scalar $self) str { return Cannoli::client_cert_field($self, "i_dn"); }
+func client_cert_serial(scalar $self) str { return Cannoli::client_cert_field($self, "serial"); }
+func client_cert_fingerprint(scalar $self) str { return Cannoli::client_cert_field($self, "fingerprint_sha256"); }
+func client_cert_pem(scalar $self) str { return Cannoli::client_cert_field($self, "cert"); }
 
 # A variable set by auth_request_set ("" if none).
-func Cannoli_var(scalar $self, str $name) str {
+func var(scalar $self, str $name) str {
     if (!exists(%{$self}, "_vars")) { return ""; }
     my scalar $v = $self->{"_vars"};
     return exists(%{$v}, $name) ? ("" . $v->{$name}) : "";
 }
 
-func Cannoli_path_info(scalar $self) str {
+func path_info(scalar $self) str {
     return $self->{"_path_info"};
 }
 
-func Cannoli_query_string(scalar $self) str {
+func query_string(scalar $self) str {
     return $self->{"_query_string"};
 }
 
-func Cannoli_body(scalar $self) str {
+func body(scalar $self) str {
     return $self->{"_body"};
 }
 
-# Get parsed JSON Cannoli_body(lazy parsing)
-func Cannoli_json_body(scalar $self) scalar {
+# Get parsed JSON body(lazy parsing)
+func json_body(scalar $self) scalar {
     # Return cached if already parsed
     if (exists(%{$self}, "_json_body_parsed")) {
         return $self->{"_json_body"};
@@ -199,7 +222,7 @@ func Cannoli_json_body(scalar $self) scalar {
 }
 
 # Get a value from JSON body by key
-func Cannoli_json_param(scalar $self, str $key) scalar {
+func json_param(scalar $self, str $key) scalar {
     my scalar $json = $self->json_body();
     if (!defined($json)) {
         return undef;
@@ -214,47 +237,47 @@ func Cannoli_json_param(scalar $self, str $key) scalar {
 }
 
 # Check if request has JSON content type
-func Cannoli_is_json(scalar $self) int {
+func is_json(scalar $self) int {
     my str $ct = $self->{"_content_type"};
     return index($ct, "application/json") >= 0;
 }
 
-func Cannoli_remote_addr(scalar $self) str {
+func remote_addr(scalar $self) str {
     return $self->{"_remote_addr"};
 }
 
 # "https" when the request arrived over TLS, directly or via a trusted proxy
-func Cannoli_scheme(scalar $self) str {
+func scheme(scalar $self) str {
     return $self->{"_scheme"};
 }
 
-func Cannoli_is_secure(scalar $self) int {
+func is_secure(scalar $self) int {
     return $self->{"_scheme"} eq "https" ? 1 : 0;
 }
 
 # 1 when this worker is finishing up (recycling, reload, shutdown): a
 # long-lived handler should end its connection so the worker can exit.
-func Cannoli_worker_draining(scalar $self) int {
+func worker_draining(scalar $self) int {
     defined($self);
     return Cannoli::Server::is_draining();
 }
 
 # Per-request ID (also sent as X-Request-Id and usable in logs)
-func Cannoli_request_id(scalar $self) str {
+func request_id(scalar $self) str {
     return exists(%{$self}, "_request_id") ? $self->{"_request_id"} : "";
 }
 
-func Cannoli_request_content_type(scalar $self) str {
+func request_content_type(scalar $self) str {
     return $self->{"_content_type"};
 }
 
 # Get all request headers as hash ref
-func Cannoli_headers(scalar $self) scalar {
+func headers(scalar $self) scalar {
     return $self->{"_headers"};
 }
 
-# Get a specific request Cannoli_header(case-insensitive)
-func Cannoli_header(scalar $self, str $name) str {
+# Get a specific request header(case-insensitive)
+func header(scalar $self, str $name) str {
     my str $lc_name = lc($name);
     my scalar $hdrs = $self->{"_headers"};
     if (exists(%{$hdrs}, $lc_name)) {
@@ -264,18 +287,18 @@ func Cannoli_header(scalar $self, str $name) str {
 }
 
 # Check if request has a header
-func Cannoli_has_header(scalar $self, str $name) int {
+func has_header(scalar $self, str $name) int {
     my str $lc_name = lc($name);
     return exists(%{$self->{"_headers"}}, $lc_name);
 }
 
 # Get all parsed parameters
-func Cannoli_params(scalar $self) scalar {
+func params(scalar $self) scalar {
     return $self->{"_params"};
 }
 
 # Get a specific parameter
-func Cannoli_param(scalar $self, str $name) str {
+func param(scalar $self, str $name) str {
     my scalar $p = $self->{"_params"};
     if (exists(%{$p}, $name)) {
         return $p->{$name};
@@ -284,7 +307,7 @@ func Cannoli_param(scalar $self, str $name) str {
 }
 
 # Check if parameter exists
-func Cannoli_has_param(scalar $self, str $name) int {
+func has_param(scalar $self, str $name) int {
     return exists(%{$self->{"_params"}}, $name);
 }
 
@@ -294,7 +317,7 @@ func Cannoli_has_param(scalar $self, str $name) int {
 
 # Get an uploaded file by field name
 # Returns hash with: name, filename, content_type, content, size
-func Cannoli_file(scalar $self, str $name) scalar {
+func file(scalar $self, str $name) scalar {
     my scalar $files = $self->{"_files"};
     if (!defined($files)) {
         return undef;
@@ -306,7 +329,7 @@ func Cannoli_file(scalar $self, str $name) scalar {
 }
 
 # Get all uploaded files as hash ref
-func Cannoli_files(scalar $self) scalar {
+func files(scalar $self) scalar {
     my scalar $files = $self->{"_files"};
     if (!defined($files)) {
         my hash %empty = ();
@@ -316,7 +339,7 @@ func Cannoli_files(scalar $self) scalar {
 }
 
 # Check if a file was uploaded with the given field name
-func Cannoli_has_file(scalar $self, str $name) int {
+func has_file(scalar $self, str $name) int {
     my scalar $files = $self->{"_files"};
     if (!defined($files)) {
         return 0;
@@ -325,7 +348,7 @@ func Cannoli_has_file(scalar $self, str $name) int {
 }
 
 # Get file content by field name
-func Cannoli_file_content(scalar $self, str $name) str {
+func file_content(scalar $self, str $name) str {
     my scalar $file = $self->file($name);
     if (!defined($file)) {
         return "";
@@ -334,7 +357,7 @@ func Cannoli_file_content(scalar $self, str $name) str {
 }
 
 # Get original filename by field name
-func Cannoli_file_name(scalar $self, str $name) str {
+func file_name(scalar $self, str $name) str {
     my scalar $file = $self->file($name);
     if (!defined($file)) {
         return "";
@@ -343,7 +366,7 @@ func Cannoli_file_name(scalar $self, str $name) str {
 }
 
 # Get file size by field name
-func Cannoli_file_size(scalar $self, str $name) int {
+func file_size(scalar $self, str $name) int {
     my scalar $file = $self->file($name);
     if (!defined($file)) {
         return 0;
@@ -352,7 +375,7 @@ func Cannoli_file_size(scalar $self, str $name) int {
 }
 
 # Get file content type by field name
-func Cannoli_file_type(scalar $self, str $name) str {
+func file_type(scalar $self, str $name) str {
     my scalar $file = $self->file($name);
     if (!defined($file)) {
         return "";
@@ -361,12 +384,12 @@ func Cannoli_file_type(scalar $self, str $name) str {
 }
 
 # Get route captures
-func Cannoli_captures(scalar $self) scalar {
+func captures(scalar $self) scalar {
     return $self->{"_captures"};
 }
 
 # Get a specific capture by index
-func Cannoli_capture(scalar $self, int $idx) str {
+func capture(scalar $self, int $idx) str {
     my scalar $caps = $self->{"_captures"};
     if ($idx < scalar(@{$caps})) {
         return $caps->[$idx];
@@ -375,51 +398,51 @@ func Cannoli_capture(scalar $self, int $idx) str {
 }
 
 # Check request method helpers
-func Cannoli_is_get(scalar $self) int {
+func is_get(scalar $self) int {
     return $self->{"_method"} eq "GET";
 }
 
-func Cannoli_is_post(scalar $self) int {
+func is_post(scalar $self) int {
     return $self->{"_method"} eq "POST";
 }
 
-func Cannoli_is_put(scalar $self) int {
+func is_put(scalar $self) int {
     return $self->{"_method"} eq "PUT";
 }
 
-func Cannoli_is_delete(scalar $self) int {
+func is_delete(scalar $self) int {
     return $self->{"_method"} eq "DELETE";
 }
 
-func Cannoli_is_patch(scalar $self) int {
+func is_patch(scalar $self) int {
     return $self->{"_method"} eq "PATCH";
 }
 
-func Cannoli_is_head(scalar $self) int {
+func is_head(scalar $self) int {
     return $self->{"_method"} eq "HEAD";
 }
 
-func Cannoli_is_options(scalar $self) int {
+func is_options(scalar $self) int {
     return $self->{"_method"} eq "OPTIONS";
 }
 
 # Check if AJAX request
-func Cannoli_is_ajax(scalar $self) int {
+func is_ajax(scalar $self) int {
     return $self->header("x-requested-with") eq "XMLHttpRequest";
 }
 
 # Get user agent
-func Cannoli_user_agent(scalar $self) str {
+func user_agent(scalar $self) str {
     return $self->header("user-agent");
 }
 
 # Get referer
-func Cannoli_referer(scalar $self) str {
+func referer(scalar $self) str {
     return $self->header("referer");
 }
 
 # Get host
-func Cannoli_host(scalar $self) str {
+func host(scalar $self) str {
     return $self->header("host");
 }
 
@@ -428,42 +451,42 @@ func Cannoli_host(scalar $self) str {
 #
 
 # $r->args - returns request arguments (query string)
-func Cannoli_args(scalar $self) str {
+func args(scalar $self) str {
     return $self->{"_query_string"};
 }
 
 # $r->uri - returns request URI (path)
-func Cannoli_uri(scalar $self) str {
+func uri(scalar $self) str {
     return $self->{"_path"};
 }
 
 # $r->request_method - returns HTTP method
-func Cannoli_request_method(scalar $self) str {
+func request_method(scalar $self) str {
     return $self->{"_method"};
 }
 
 # $r->request_body - returns client request body
-func Cannoli_request_body(scalar $self) str {
+func request_body(scalar $self) str {
     return $self->{"_body"};
 }
 
 # $r->header_in(field) - returns value of client request header
-func Cannoli_header_in(scalar $self, str $field) str {
+func header_in(scalar $self, str $field) str {
     return $self->header($field);
 }
 
 # $r->header_out(field, value) - sets response header field
-func Cannoli_header_out(scalar $self, str $field, str $value) scalar {
+func header_out(scalar $self, str $field, str $value) scalar {
     return $self->set_header($field, $value);
 }
 
 # $r->header_only - returns true if HEAD request
-func Cannoli_header_only(scalar $self) int {
+func header_only(scalar $self) int {
     return $self->{"_method"} eq "HEAD";
 }
 
 # $r->filename - returns document_root + path
-func Cannoli_filename(scalar $self) str {
+func filename(scalar $self) str {
     my str $root = $self->{"_document_root"};
     if (length($root) == 0) {
         return "";
@@ -472,13 +495,13 @@ func Cannoli_filename(scalar $self) str {
 }
 
 # $r->unescape(text) - URL decode
-func Cannoli_unescape(scalar $self, str $text) str {
+func unescape(scalar $self, str $text) str {
     defined($self);
-    return Cannoli_url_decode($text);
+    return ::url_decode($text);
 }
 
 # $r->variable(name[, value]) - get/set request variable
-func Cannoli_variable(scalar $self, str $name, scalar $value = undef) scalar {
+func variable(scalar $self, str $name, scalar $value = undef) scalar {
     my scalar $vars = $self->{"_variables"};
     # An empty string reads, like the original API ($c->variable("foo", "")
     # is the established getter idiom); any other value -- including a
@@ -494,17 +517,17 @@ func Cannoli_variable(scalar $self, str $name, scalar $value = undef) scalar {
 }
 
 # Alias: stash
-func Cannoli_unset_variable(scalar $self, str $name) scalar {
+func unset_variable(scalar $self, str $name) scalar {
     delete($self->{"_variables"}->{$name});
     return $self;
 }
 
-func Cannoli_stash(scalar $self, str $name, scalar $value = undef) scalar {
+func stash(scalar $self, str $name, scalar $value = undef) scalar {
     return $self->variable($name, $value);
 }
 
 # $r->log_error(errno, message) - log error
-func Cannoli_log_error(scalar $self, int $errno, str $message) scalar {
+func log_error(scalar $self, int $errno, str $message) scalar {
     if ($errno != 0) {
         say("[error] " . $message . " (errno: " . $errno . ")");
     } else {
@@ -514,23 +537,23 @@ func Cannoli_log_error(scalar $self, int $errno, str $message) scalar {
 }
 
 # $r->allow_ranges - enable byte-range support
-func Cannoli_allow_ranges(scalar $self) scalar {
+func allow_ranges(scalar $self) scalar {
     $self->{"_allow_ranges"} = 1;
     return $self;
 }
 
 # $r->flush - no-op in our model
-func Cannoli_flush(scalar $self) scalar {
+func flush(scalar $self) scalar {
     return $self;
 }
 
 # $r->discard_request_body - no-op
-func Cannoli_discard_request_body(scalar $self) scalar {
+func discard_request_body(scalar $self) scalar {
     return $self;
 }
 
 # $r->send_http_header(type) - set content type
-func Cannoli_send_http_header(scalar $self, str $type) scalar {
+func send_http_header(scalar $self, str $type) scalar {
     if (length($type) > 0) {
         $self->content_type($type);
     }
@@ -542,7 +565,7 @@ func Cannoli_send_http_header(scalar $self, str $type) scalar {
 #
 
 # Set/get response status
-func Cannoli_status(scalar $self, int $code) scalar {
+func status(scalar $self, int $code) scalar {
     if ($code > 0) {
         $self->{"_res_status"} = $code;
     }
@@ -550,12 +573,12 @@ func Cannoli_status(scalar $self, int $code) scalar {
 }
 
 # Get status code
-func Cannoli_get_status(scalar $self) int {
+func get_status(scalar $self) int {
     return $self->{"_res_status"};
 }
 
 # Set/get response content type
-func Cannoli_content_type(scalar $self, str $type) scalar {
+func content_type(scalar $self, str $type) scalar {
     if (length($type) > 0) {
         $self->{"_res_content_type"} = $type;
     }
@@ -563,46 +586,46 @@ func Cannoli_content_type(scalar $self, str $type) scalar {
 }
 
 # Get content type
-func Cannoli_get_content_type(scalar $self) str {
+func get_content_type(scalar $self) str {
     return $self->{"_res_content_type"};
 }
 
 # Set a response header
-func Cannoli_set_header(scalar $self, str $name, str $value) scalar {
+func set_header(scalar $self, str $name, str $value) scalar {
     my scalar $hdrs = $self->{"_res_headers"};
     $hdrs->{$name} = $value;
     return $self;
 }
 
 # Get response headers
-func Cannoli_response_headers(scalar $self) scalar {
+func response_headers(scalar $self) scalar {
     return $self->{"_res_headers"};
 }
 
 # Write to response body
-func Cannoli_write_body(scalar $self, str $content) scalar {
+func write_body(scalar $self, str $content) scalar {
     $self->{"_res_body"} = $self->{"_res_body"} . $content;
     return $self;
 }
 
-# Alias for Cannoli_write_body(nginx compat: print)
-func Cannoli_print_body(scalar $self, str $content) scalar {
+# Alias for write_body(nginx compat: print)
+func print_body(scalar $self, str $content) scalar {
     return $self->write_body($content);
 }
 
-# Set response Cannoli_body(replaces existing)
-func Cannoli_body_set(scalar $self, str $content) scalar {
+# Set response body(replaces existing)
+func body_set(scalar $self, str $content) scalar {
     $self->{"_res_body"} = $content;
     return $self;
 }
 
 # Get response body
-func Cannoli_response_body(scalar $self) str {
+func response_body(scalar $self) str {
     return $self->{"_res_body"};
 }
 
 # Send redirect
-func Cannoli_redirect(scalar $self, str $url, int $code) scalar {
+func redirect(scalar $self, str $url, int $code) scalar {
     $self->{"_res_redirect"} = $url;
     if ($code > 0) {
         $self->{"_res_status"} = $code;
@@ -613,28 +636,28 @@ func Cannoli_redirect(scalar $self, str $url, int $code) scalar {
 }
 
 # Render JSON response
-func Cannoli_render_json(scalar $self, scalar $data) scalar {
+func render_json(scalar $self, scalar $data) scalar {
     $self->content_type("application/json");
-    $self->write_body(Cannoli_to_json($data));
+    $self->write_body(::to_json($data));
     return $self;
 }
 
 # Render text response
-func Cannoli_render_text(scalar $self, str $text) scalar {
+func render_text(scalar $self, str $text) scalar {
     $self->content_type("text/plain");
     $self->write_body($text);
     return $self;
 }
 
 # Render HTML response
-func Cannoli_render_html(scalar $self, str $html) scalar {
+func render_html(scalar $self, str $html) scalar {
     $self->content_type("text/html");
     $self->write_body($html);
     return $self;
 }
 
 # Send error response
-func Cannoli_error(scalar $self, int $code, str $message) scalar {
+func error(scalar $self, int $code, str $message) scalar {
     if ($code == 0) {
         $code = 500;
     }
@@ -643,12 +666,12 @@ func Cannoli_error(scalar $self, int $code, str $message) scalar {
     if (length($message) == 0) {
         $message = "Internal Server Error";
     }
-    $self->body_set(Cannoli_to_json({"error" => $message}));
+    $self->body_set(::to_json({"error" => $message}));
     return $self;
 }
 
 # Send not found response
-func Cannoli_not_found(scalar $self, str $message) scalar {
+func not_found(scalar $self, str $message) scalar {
     if (length($message) == 0) {
         $message = "Not Found";
     }
@@ -656,7 +679,7 @@ func Cannoli_not_found(scalar $self, str $message) scalar {
 }
 
 # Send bad request response
-func Cannoli_bad_request(scalar $self, str $message) scalar {
+func bad_request(scalar $self, str $message) scalar {
     if (length($message) == 0) {
         $message = "Bad Request";
     }
@@ -664,7 +687,7 @@ func Cannoli_bad_request(scalar $self, str $message) scalar {
 }
 
 # Set cookie
-func Cannoli_set_cookie(scalar $self, str $name, str $value, str $path, int $max_age = -1, int $httponly = 0, int $secure = 0, str $samesite = "") scalar {
+func set_cookie(scalar $self, str $name, str $value, str $path, int $max_age = -1, int $httponly = 0, int $secure = 0, str $samesite = "") scalar {
     # Reject what would inject cookie attributes or break the header
     if (Cannoli::Response::valid_header_name($name) == 0 || index($name, "=") >= 0
         || $value =~ /[;,\x00-\x1f\x7f]/ || $path =~ /[;\x00-\x1f\x7f]/
@@ -715,12 +738,12 @@ func Cannoli_set_cookie(scalar $self, str $name, str $value, str $path, int $max
 }
 
 # Tell the browser to delete a cookie (same name and path it was set with)
-func Cannoli_expire_cookie(scalar $self, str $name, str $path = "/") scalar {
+func expire_cookie(scalar $self, str $name, str $path = "/") scalar {
     return $self->set_cookie($name, "", $path, -2, 1, $self->is_secure());
 }
 
 # Send file content
-func Cannoli_sendfile(scalar $self, str $filepath) scalar {
+func sendfile(scalar $self, str $filepath) scalar {
     if (!core::is_file($filepath)) {
         $self->log_error(0, "File not found: " . $filepath);
         return $self;
@@ -764,7 +787,7 @@ func Cannoli_sendfile(scalar $self, str $filepath) scalar {
 # Content-Range for a part. $length < 0 means "to the end of the file".
 # Returns 1, or 0 when $path is not a regular file or the range is not
 # inside it (nothing is changed then).
-func Cannoli_send_file_range(scalar $self, str $path, int $offset = 0, int $length = -1) int {
+func send_file_range(scalar $self, str $path, int $offset = 0, int $length = -1) int {
     if (!core::is_file($path)) { return 0; }
 
     my scalar $st = core::stat($path);
@@ -790,24 +813,24 @@ func Cannoli_send_file_range(scalar $self, str $path, int $offset = 0, int $leng
 # The string a library handler returns to say "handled; the response is on
 # $c" (any other non-empty string works too, but may be used as the body
 # when the handler wrote none).
-func Cannoli_done_marker() str {
+func done_marker() str {
     return core::byte(1) . "cannoli:done";
 }
 
-func Cannoli_done(scalar $self) str {
+func done(scalar $self) str {
     return ::done_marker();
 }
 
 # Tell the server this handler is meant to run for a long time without
 # sending anything (a WebSocket, a slow event stream), so the stuck-worker
 # check (server.handler_timeout) leaves it alone. ws_accept() calls it.
-func Cannoli_long_running(scalar $self) scalar {
+func long_running(scalar $self) scalar {
     if (exists(%{$self}, "_server")) { Cannoli::Server::long_lived($self->{"_server"}); }
     return $self;
 }
 
 # 1 if the handler has put anything of a response on this object.
-func Cannoli_has_response(scalar $self) int {
+func has_response(scalar $self) int {
     if (exists(%{$self}, "_ws_active") && $self->{"_ws_active"} == 1) { return 1; }
     if ($self->is_chunked() == 1) { return 1; }
     if ($self->{"_res_status"} != 200) { return 1; }
@@ -823,14 +846,14 @@ func Cannoli_has_response(scalar $self) int {
 #   RESPONSE:status:headers_len:headers:body   (headers: "Name:value\n...")
 # (also STATUS:code:body and REDIRECT:url). Only for strings the library
 # built itself: the framing is trusted.
-func Cannoli_framed_response(scalar $self, str $framed) str {
+func framed_response(scalar $self, str $framed) str {
     $self->{"_res_framed"} = $framed;
     return ::done_marker();
 }
 
 # Start a chunked response - sends headers immediately
-# After calling this, use Cannoli_write_chunk() to send data, then Cannoli_end_chunked() to finish
-func Cannoli_start_chunked(scalar $self) scalar {
+# After calling this, use write_chunk() to send data, then end_chunked() to finish
+func start_chunked(scalar $self) scalar {
     # Build a response hash with current settings
     my hash %res = Cannoli::Response::new();
     Cannoli::Response::status(\%res, $self->{"_res_status"});
@@ -889,7 +912,7 @@ func Cannoli_start_chunked(scalar $self) scalar {
 
 # Write a chunk of data. Returns the bytes written, or -1 once the client
 # is gone or has stopped reading (the handler should stop producing).
-func Cannoli_write_chunk(scalar $self, str $data) int {
+func write_chunk(scalar $self, str $data) int {
     my int $byte_len = core::byte_length($data);
     if ($byte_len == 0) {
         return 0;
@@ -918,7 +941,7 @@ func Cannoli_write_chunk(scalar $self, str $data) int {
 }
 
 # End the chunked response - sends terminating chunk
-func Cannoli_end_chunked(scalar $self) scalar {
+func end_chunked(scalar $self) scalar {
     if (exists(%{$self}, "_cgi") || exists(%{$self}, "_h2")) { return $self; }
     my str $terminator = "0\r\n\r\n";
 
@@ -934,7 +957,7 @@ func Cannoli_end_chunked(scalar $self) scalar {
 }
 
 # Check if response is in chunked mode
-func Cannoli_is_chunked(scalar $self) int {
+func is_chunked(scalar $self) int {
     if (exists(%{$self}, "_chunked")) {
         return $self->{"_chunked"};
     }
@@ -949,7 +972,7 @@ func Cannoli_is_chunked(scalar $self) int {
 # Origin header, when a browser sends one, must match Host -- blocks
 # cross-site WebSocket hijacking), "*" = any, or a comma-separated list of
 # origins ("https://app.example.com").
-func Cannoli_ws_accept(scalar $self, str $protocol = "", str $allowed_origins = "") scalar {
+func ws_accept(scalar $self, str $protocol = "", str $allowed_origins = "") scalar {
     if (exists(%{$self}, "_h2")) { return undef; }    # no upgrades over HTTP/2
     my hash %req = ();
     $req{"method"} = $self->{"_method"};
@@ -992,33 +1015,33 @@ func Cannoli_ws_accept(scalar $self, str $protocol = "", str $allowed_origins = 
 # Next complete message: {type => "text"|"binary", data => ...}, or undef
 # once the peer closed (or broke the protocol). Pings are answered and
 # fragments reassembled automatically.
-func Cannoli_ws_recv(scalar $self) scalar {
+func ws_recv(scalar $self) scalar {
     if (!exists(%{$self}, "_ws")) { return undef; }
     return Cannoli::WebSocket::recv_message($self->{"_ws"});
 }
 
-func Cannoli_ws_send(scalar $self, str $text) int {
+func ws_send(scalar $self, str $text) int {
     if (!exists(%{$self}, "_ws")) { return -1; }
     return Cannoli::WebSocket::send_text($self->{"_ws"}, $text);
 }
 
-func Cannoli_ws_send_binary(scalar $self, str $data) int {
+func ws_send_binary(scalar $self, str $data) int {
     if (!exists(%{$self}, "_ws")) { return -1; }
     return Cannoli::WebSocket::send_binary($self->{"_ws"}, $data);
 }
 
-func Cannoli_ws_ping(scalar $self, str $data = "") int {
+func ws_ping(scalar $self, str $data = "") int {
     if (!exists(%{$self}, "_ws")) { return -1; }
     return Cannoli::WebSocket::send_ping($self->{"_ws"}, $data);
 }
 
-func Cannoli_ws_close(scalar $self, int $code = 1000, str $reason = "") scalar {
+func ws_close(scalar $self, int $code = 1000, str $reason = "") scalar {
     if (exists(%{$self}, "_ws")) { Cannoli::WebSocket::close($self->{"_ws"}, $code, $reason); }
     return $self;
 }
 
 # Limit for one incoming message (default 1MB)
-func Cannoli_ws_max_message(scalar $self, int $bytes) scalar {
+func ws_max_message(scalar $self, int $bytes) scalar {
     if (exists(%{$self}, "_ws")) { $self->{"_ws"}->{"max_message"} = $bytes; }
     return $self;
 }
@@ -1027,7 +1050,7 @@ func Cannoli_ws_max_message(scalar $self, int $bytes) scalar {
 # Build response hash from Cannoli state
 #
 
-func Cannoli_build_response(scalar $self) hash {
+func build_response(scalar $self) hash {
     if (exists(%{$self}, "_ws_active") && $self->{"_ws_active"} == 1) {
         my int $status = 101;
         if (exists(%{$self}, "_ws_status")) {
@@ -1113,7 +1136,7 @@ func Cannoli_build_response(scalar $self) hash {
 
 # Copy one response header (a string, or an array ref for repeated
 # headers such as Set-Cookie) into a response hash.
-func Cannoli_copy_res_header(scalar $res, str $name, scalar $value) void {
+func copy_res_header(scalar $res, str $name, scalar $value) void {
     if (defined($value) && ref($value) eq "ARRAY") {
         Cannoli::Response::remove_header($res, $name);
         foreach my scalar $v (@{$value}) {
@@ -1131,12 +1154,12 @@ func Cannoli_copy_res_header(scalar $res, str $name, scalar $value) void {
 #
 
 # URL decode helper
-func Cannoli_url_decode(str $s) str {
+func url_decode(str $s) str {
     return Cannoli::Request::url_decode($s);
 }
 
 # Hex to int helper
-func Cannoli_hex_to_int(str $hex) int {
+func hex_to_int(str $hex) int {
     my int $result = 0;
     my int $i = 0;
     my int $len = length($hex);
@@ -1161,12 +1184,12 @@ func Cannoli_hex_to_int(str $hex) int {
 }
 
 # Create Cannoli object from request hash (convenience function)
-func Cannoli_from_request(scalar $req) scalar {
-    return Cannoli_new($req);
+func from_request(scalar $req) scalar {
+    return ::new($req);
 }
 
 # Simple JSON encoder
-func Cannoli_to_json(scalar $data) str {
+func to_json(scalar $data) str {
     if (!defined($data)) {
         return "null";
     }
@@ -1186,7 +1209,7 @@ func Cannoli_to_json(scalar $data) str {
             if ($i > 0) {
                 $result = $result . ",";
             }
-            $result = $result . "\"" . Cannoli_json_escape($key) . "\":" . Cannoli_to_json($val);
+            $result = $result . "\"" . ::json_escape($key) . "\":" . ::to_json($val);
             $i = $i + 1;
         }
         return $result . "}";
@@ -1201,7 +1224,7 @@ func Cannoli_to_json(scalar $data) str {
             if ($i > 0) {
                 $result = $result . ",";
             }
-            $result = $result . Cannoli_to_json($data->[$i]);
+            $result = $result . ::to_json($data->[$i]);
             $i = $i + 1;
         }
         return $result . "]";
@@ -1223,11 +1246,11 @@ func Cannoli_to_json(scalar $data) str {
         return $s;
     }
 
-    return "\"" . Cannoli_json_escape($s) . "\"";
+    return "\"" . ::json_escape($s) . "\"";
 }
 
 # JSON string escape helper (RFC 8259 compliant)
-func Cannoli_json_escape(str $s) str {
+func json_escape(str $s) str {
     my str $hex = "0123456789abcdef";
     my str $result = "";
     my int $len = length($s);
@@ -1267,7 +1290,7 @@ func Cannoli_json_escape(str $s) str {
 # ===== Error handling methods =====
 
 # Get the error code (set when error handler is called)
-func Cannoli_error_code(scalar $self) int {
+func error_code(scalar $self) int {
     if (exists(%{$self}, "_error_code")) {
         return $self->{"_error_code"};
     }
@@ -1275,7 +1298,7 @@ func Cannoli_error_code(scalar $self) int {
 }
 
 # Get the error message (set when error handler is called)
-func Cannoli_error_message(scalar $self) str {
+func error_message(scalar $self) str {
     if (exists(%{$self}, "_error_message")) {
         return $self->{"_error_message"};
     }
@@ -1283,13 +1306,13 @@ func Cannoli_error_message(scalar $self) str {
 }
 
 # Throw an exception (will be caught by error handler)
-func Cannoli_throw_error(scalar $self, str $message) void {
+func throw_error(scalar $self, str $message) void {
     defined($self);
     throw $message;
 }
 
 # Render a custom error page
-func Cannoli_render_error(scalar $self, int $code, str $message) void {
+func render_error(scalar $self, int $code, str $message) void {
     $self->status($code);
     $self->content_type("text/html");
 
@@ -1316,17 +1339,17 @@ func Cannoli_render_error(scalar $self, int $code, str $message) void {
 # ===== Compression methods =====
 
 # Enable gzip compression for this response
-func Cannoli_compress(scalar $self) void {
+func compress(scalar $self) void {
     $self->{"_compress"} = 1;
 }
 
 # Enable auto-compression (based on Accept-Encoding)
-func Cannoli_auto_compress(scalar $self) void {
+func auto_compress(scalar $self) void {
     $self->{"_auto_compress"} = 1;
 }
 
 # Check if compression is enabled
-func Cannoli_is_compress_enabled(scalar $self) int {
+func is_compress_enabled(scalar $self) int {
     if (exists(%{$self}, "_compress")) {
         return $self->{"_compress"};
     }
@@ -1338,8 +1361,8 @@ func Cannoli_is_compress_enabled(scalar $self) int {
 
 # ===== Session methods =====
 
-# Get or create Cannoli_session(lazy loading from cookie)
-func Cannoli_session(scalar $self) scalar {
+# Get or create session(lazy loading from cookie)
+func session(scalar $self) scalar {
     # Return cached session if already loaded
     if (exists(%{$self}, "_session") && defined($self->{"_session"})) {
         return $self->{"_session"};
@@ -1389,33 +1412,33 @@ func Cannoli_session(scalar $self) scalar {
 }
 
 # Get a value from session
-func Cannoli_session_get(scalar $self, str $key) scalar {
+func session_get(scalar $self, str $key) scalar {
     my scalar $session = $self->session();
     return Cannoli::Session::get($session, $key);
 }
 
 # Set a value in session
-func Cannoli_session_set(scalar $self, str $key, scalar $value) scalar {
+func session_set(scalar $self, str $key, scalar $value) scalar {
     my scalar $session = $self->session();
     Cannoli::Session::set($session, $key, $value);
     return $self;
 }
 
 # Check if session has a key
-func Cannoli_session_has(scalar $self, str $key) int {
+func session_has(scalar $self, str $key) int {
     my scalar $session = $self->session();
     return Cannoli::Session::has($session, $key);
 }
 
 # Delete a value from session
-func Cannoli_session_delete(scalar $self, str $key) scalar {
+func session_delete(scalar $self, str $key) scalar {
     my scalar $session = $self->session();
     Cannoli::Session::delete($session, $key);
     return $self;
 }
 
 # Save session and set cookie if new
-func Cannoli_session_save(scalar $self) scalar {
+func session_save(scalar $self) scalar {
     if (!exists(%{$self}, "_session")) {
         return $self;
     }
@@ -1438,7 +1461,7 @@ func Cannoli_session_save(scalar $self) scalar {
 # Destroy session and clear cookie
 # Give the session a new ID, keeping its data (call after login or any
 # privilege change, against session fixation). The old ID stops working.
-func Cannoli_session_regenerate(scalar $self) scalar {
+func session_regenerate(scalar $self) scalar {
     my scalar $session = $self->session();
     if (!defined($session)) { return $self; }
     Cannoli::Session::regenerate($session);
@@ -1446,7 +1469,7 @@ func Cannoli_session_regenerate(scalar $self) scalar {
     return $self;
 }
 
-func Cannoli_session_destroy(scalar $self) scalar {
+func session_destroy(scalar $self) scalar {
     my str $cookie_name = Cannoli::Session::cookie_name();
     my str $session_id = "";
 
@@ -1479,7 +1502,7 @@ func Cannoli_session_destroy(scalar $self) scalar {
 }
 
 # Get session ID
-func Cannoli_session_id(scalar $self) str {
+func session_id(scalar $self) str {
     my scalar $session = $self->session();
     return Cannoli::Session::id($session);
 }
@@ -1487,7 +1510,7 @@ func Cannoli_session_id(scalar $self) str {
 # ===== Template methods =====
 
 # Render a template and set response body
-func Cannoli_render(scalar $self, str $template_name, scalar $vars) scalar {
+func render(scalar $self, str $template_name, scalar $vars) scalar {
     my str $html = Cannoli::Template::render($template_name, $vars);
     if (length($self->{"_res_content_type"}) == 0) {
         $self->content_type("text/html; charset=utf-8");
@@ -1497,7 +1520,7 @@ func Cannoli_render(scalar $self, str $template_name, scalar $vars) scalar {
 }
 
 # Render a template with HTML escaping (safe mode)
-func Cannoli_render_safe(scalar $self, str $template_name, scalar $vars) scalar {
+func render_safe(scalar $self, str $template_name, scalar $vars) scalar {
     my str $html = Cannoli::Template::render_safe($template_name, $vars);
     if (length($self->{"_res_content_type"}) == 0) {
         $self->content_type("text/html; charset=utf-8");
@@ -1507,7 +1530,7 @@ func Cannoli_render_safe(scalar $self, str $template_name, scalar $vars) scalar 
 }
 
 # Render a template with a layout
-func Cannoli_render_with_layout(scalar $self, str $template_name, str $layout_name, scalar $vars) scalar {
+func render_with_layout(scalar $self, str $template_name, str $layout_name, scalar $vars) scalar {
     my str $html = Cannoli::Template::render_with_layout($template_name, $layout_name, $vars);
     if (length($self->{"_res_content_type"}) == 0) {
         $self->content_type("text/html; charset=utf-8");
@@ -1517,7 +1540,7 @@ func Cannoli_render_with_layout(scalar $self, str $template_name, str $layout_na
 }
 
 # Render a template string directly
-func Cannoli_render_string(scalar $self, str $template, scalar $vars) scalar {
+func render_string(scalar $self, str $template, scalar $vars) scalar {
     my str $html = Cannoli::Template::render_string_safe($template, $vars);
     if (length($self->{"_res_content_type"}) == 0) {
         $self->content_type("text/html; charset=utf-8");
@@ -1530,14 +1553,14 @@ func Cannoli_render_string(scalar $self, str $template, scalar $vars) scalar {
 
 # Create a validator from rules hash
 # rules format: { "email" => ["required", "email"], "password" => ["required", "min_length:8"] }
-func Cannoli_validate(scalar $self, scalar $rules) scalar {
+func validate(scalar $self, scalar $rules) scalar {
     my scalar $params = $self->{"_params"};
 
     # Also include JSON body params if available
     if ($self->is_json() == 1) {
         my scalar $json_body = $self->json_body();
         if (defined($json_body) && reftype($json_body) eq "HASH") {
-            # Merge JSON body into Cannoli_params(JSON takes precedence)
+            # Merge JSON body into params(JSON takes precedence)
             my array @json_keys = keys(%{$json_body});
             my int $i = 0;
             while ($i < scalar(@json_keys)) {
@@ -1553,7 +1576,7 @@ func Cannoli_validate(scalar $self, scalar $rules) scalar {
 
 # Validate and return JSON error response if invalid
 # Returns 1 if valid, 0 if invalid (and sets error response)
-func Cannoli_validate_or_error(scalar $self, scalar $rules) int {
+func validate_or_error(scalar $self, scalar $rules) int {
     my scalar $v = $self->validate($rules);
 
     if (Cannoli::Validation::validate($v) == 0) {
@@ -1571,7 +1594,7 @@ func Cannoli_validate_or_error(scalar $self, scalar $rules) int {
 
 # Set CORS headers for cross-origin requests
 # Usage: $c->cors("*") or $c->cors("https://example.com")
-func Cannoli_cors(scalar $self, str $origin) scalar {
+func cors(scalar $self, str $origin) scalar {
     $self->set_header("Access-Control-Allow-Origin", $origin);
     $self->set_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
     $self->set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
@@ -1581,7 +1604,7 @@ func Cannoli_cors(scalar $self, str $origin) scalar {
 
 # Set CORS headers with custom options
 # $options: { "methods" => "GET,POST", "headers" => "X-Custom", "credentials" => 1, "max_age" => 3600 }
-func Cannoli_cors_options(scalar $self, str $origin, scalar $options) scalar {
+func cors_options(scalar $self, str $origin, scalar $options) scalar {
     $self->set_header("Access-Control-Allow-Origin", $origin);
 
     if (defined($options)) {
@@ -1612,7 +1635,7 @@ func Cannoli_cors_options(scalar $self, str $origin, scalar $options) scalar {
 }
 
 # Handle OPTIONS preflight request (returns 1 if handled, 0 otherwise)
-func Cannoli_handle_preflight(scalar $self, str $origin) int {
+func handle_preflight(scalar $self, str $origin) int {
     if ($self->method() ne "OPTIONS") {
         return 0;
     }
@@ -1629,14 +1652,14 @@ func Cannoli_handle_preflight(scalar $self, str $origin) int {
 # (They used to be one hash under "_flash", but file sessions store strings,
 # so the hash was saved as "HASH(0x...)" and every flash was lost on the
 # redirect it was meant to survive.)
-func Cannoli_flash(scalar $self, str $key, str $message) scalar {
+func flash(scalar $self, str $key, str $message) scalar {
     my scalar $session = $self->session();
     Cannoli::Session::set($session, "_flash." . $key, $message);
     return $self;
 }
 
 # Get and clear a flash message
-func Cannoli_get_flash(scalar $self, str $key) str {
+func get_flash(scalar $self, str $key) str {
     my scalar $session = $self->session();
     my scalar $data = $session->{"data"};
     my str $k = "_flash." . $key;
@@ -1652,7 +1675,7 @@ func Cannoli_get_flash(scalar $self, str $key) str {
 }
 
 # Check if a flash message exists
-func Cannoli_has_flash(scalar $self, str $key) int {
+func has_flash(scalar $self, str $key) int {
     my scalar $session = $self->session();
     my scalar $data = $session->{"data"};
     my str $k = "_flash." . $key;
@@ -1667,7 +1690,7 @@ func Cannoli_has_flash(scalar $self, str $key) int {
 }
 
 # Get all flash messages (hash of key => message) and clear them
-func Cannoli_get_all_flash(scalar $self) scalar {
+func get_all_flash(scalar $self) scalar {
     my scalar $session = $self->session();
     my scalar $data = $session->{"data"};
     my hash %out = ();
@@ -1685,19 +1708,19 @@ func Cannoli_get_all_flash(scalar $self) scalar {
 }
 
 # Common flash types
-func Cannoli_flash_success(scalar $self, str $message) scalar {
+func flash_success(scalar $self, str $message) scalar {
     return $self->flash("success", $message);
 }
 
-func Cannoli_flash_error(scalar $self, str $message) scalar {
+func flash_error(scalar $self, str $message) scalar {
     return $self->flash("error", $message);
 }
 
-func Cannoli_flash_warning(scalar $self, str $message) scalar {
+func flash_warning(scalar $self, str $message) scalar {
     return $self->flash("warning", $message);
 }
 
-func Cannoli_flash_info(scalar $self, str $message) scalar {
+func flash_info(scalar $self, str $message) scalar {
     return $self->flash("info", $message);
 }
 
@@ -1709,7 +1732,7 @@ func Cannoli_flash_info(scalar $self, str $message) scalar {
 my hash %g_b64_decode = ();
 
 # Initialize base64 decode table
-func Cannoli_init_base64() void {
+func init_base64() void {
     my str $chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     my int $i = 0;
     while ($i < 64) {
@@ -1721,10 +1744,10 @@ func Cannoli_init_base64() void {
 }
 
 # Decode base64 string
-func Cannoli_base64_decode(str $encoded) str {
+func base64_decode(str $encoded) str {
     # Initialize table if needed
     if (scalar(keys(%g_b64_decode)) == 0) {
-        Cannoli_init_base64();
+        ::init_base64();
     }
 
     my str $result = "";
@@ -1780,7 +1803,7 @@ func Cannoli_base64_decode(str $encoded) str {
 
 # Get Basic Auth credentials from request
 # Returns hash with {username, password} or undef if not present/invalid
-func Cannoli_basic_auth_credentials(scalar $self) scalar {
+func basic_auth_credentials(scalar $self) scalar {
     my str $auth_header = $self->header_in("Authorization");
 
     if (length($auth_header) == 0) {
@@ -1799,7 +1822,7 @@ func Cannoli_basic_auth_credentials(scalar $self) scalar {
 
     # Extract and decode base64 part
     my str $encoded = substr($auth_header, 6, length($auth_header) - 6);
-    my str $decoded = Cannoli_base64_decode($encoded);
+    my str $decoded = ::base64_decode($encoded);
 
     # Split on first colon (username:password)
     my int $colon_pos = index($decoded, ":");
@@ -1818,7 +1841,7 @@ func Cannoli_basic_auth_credentials(scalar $self) scalar {
 }
 
 # Get Basic Auth username (empty string if not present)
-func Cannoli_basic_auth_user(scalar $self) str {
+func basic_auth_user(scalar $self) str {
     my scalar $creds = $self->basic_auth_credentials();
     if (!defined($creds)) {
         return "";
@@ -1827,7 +1850,7 @@ func Cannoli_basic_auth_user(scalar $self) str {
 }
 
 # Get Basic Auth password (empty string if not present)
-func Cannoli_basic_auth_pass(scalar $self) str {
+func basic_auth_pass(scalar $self) str {
     my scalar $creds = $self->basic_auth_credentials();
     if (!defined($creds)) {
         return "";
@@ -1836,7 +1859,7 @@ func Cannoli_basic_auth_pass(scalar $self) str {
 }
 
 # Check if valid Basic Auth credentials are present
-func Cannoli_has_basic_auth(scalar $self) int {
+func has_basic_auth(scalar $self) int {
     my scalar $creds = $self->basic_auth_credentials();
     if (!defined($creds)) {
         return 0;
@@ -1846,7 +1869,7 @@ func Cannoli_has_basic_auth(scalar $self) int {
 
 # Send 401 Unauthorized response with WWW-Authenticate header
 # Returns a response hash that should be returned from handler
-func Cannoli_require_basic_auth(scalar $self, str $realm) hash {
+func require_basic_auth(scalar $self, str $realm) hash {
     if (length($realm) == 0) {
         $realm = "Protected Area";
     }
@@ -1860,7 +1883,7 @@ func Cannoli_require_basic_auth(scalar $self, str $realm) hash {
 
 # Validate Basic Auth against a username/password pair
 # Returns 1 if valid, 0 if not
-func Cannoli_check_basic_auth(scalar $self, str $expected_user, str $expected_pass) int {
+func check_basic_auth(scalar $self, str $expected_user, str $expected_pass) int {
     my scalar $creds = $self->basic_auth_credentials();
     if (!defined($creds)) {
         return 0;
@@ -1878,7 +1901,7 @@ func Cannoli_check_basic_auth(scalar $self, str $expected_user, str $expected_pa
 
 # Validate Basic Auth using a callback function
 # Callback receives (username, password) and returns 1 if valid
-func Cannoli_validate_basic_auth(scalar $self, scalar $validator) int {
+func validate_basic_auth(scalar $self, scalar $validator) int {
     my scalar $creds = $self->basic_auth_credentials();
     if (!defined($creds)) {
         return 0;

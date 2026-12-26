@@ -27,6 +27,8 @@
 #   4. Test chunked response:
 #      curl -v http://localhost:8080/stream
 
+use Cannoli;
+
 package upload_demo;
 
 # Handle file uploads (POST /upload)

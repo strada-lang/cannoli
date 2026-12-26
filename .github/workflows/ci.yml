@@ -55,7 +55,7 @@ jobs:
           echo "H3PY=$RUNNER_TEMP/h3/bin/python" >> "$GITHUB_ENV"
 
       - name: Build the Perl library
-        run: make -C lib/perl PERL=/usr/bin/perl
+        run: make -C contrib/perl PERL=/usr/bin/perl
 
       - name: Test
         run: |

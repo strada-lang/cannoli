@@ -17,6 +17,8 @@
 
 # t/test_config.strada - Test configuration parser
 
+use Cannoli;
+
 func test_defaults() int {
     say("Testing defaults...");
     my hash %config = Cannoli::Config::defaults();

@@ -15,7 +15,7 @@
 #     --dev -p 8080
 #
 # STATUS: experimental prototype, not maintained and not built or tested
-# with the rest of Cannoli. Use lib/perl (the embedded-interpreter library)
+# with the rest of Cannoli. Use contrib/perl (the embedded-interpreter library)
 # to run Perl handlers.
 #
 # This is MVP 1: the handler doesn't receive the Cannoli request object

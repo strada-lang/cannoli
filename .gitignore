@@ -10,10 +10,10 @@
 *.deps
 
 # Generated C (Strada -> C)
-/lib/perl/cannoli_perl_strada.c
-/lib/perla/cannoli_perla.c
-/lib/perla/cannoli_perla.c.c
-/lib/perla/safe-run-logs/
+/contrib/perl/cannoli_perl_strada.c
+/contrib/perla/cannoli_perla.c
+/contrib/perla/cannoli_perla.c.c
+/contrib/perla/safe-run-logs/
 
 # Editor and run-time leftovers
 \#*\#

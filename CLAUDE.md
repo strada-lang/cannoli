@@ -22,32 +22,37 @@ This document provides comprehensive internal documentation for the Cannoli web 
 
 ```
 /home/mflickin/p/cannoli/
-├── src/                          # Core source files (~14,100 lines)
-│   ├── main.strada              # Entry point, CLI parsing (~590 lines)
-│   ├── server.strada            # Preforking HTTP server, connection layer, scoreboard (~3,500 lines)
-│   ├── router.strada            # URL routing engine, middleware (~910 lines)
-│   ├── request.strada           # HTTP request parsing, path normalisation (~1,180 lines)
-│   ├── response.strada          # HTTP response building (~700 lines)
-│   ├── cannoli_obj.strada       # OOP request/response wrapper (~1,770 lines)
-│   ├── websocket.strada         # WebSocket protocol (~750 lines)
-│   ├── tls.strada               # TLS transport over Strada's ssl module (~190 lines)
-│   ├── app.strada               # Application framework API (~260 lines)
-│   ├── config.strada            # Configuration file parser + validation (~480 lines)
-│   ├── log.strada               # Logging, rotation (~570 lines)
-│   ├── session.strada           # Session management (~480 lines)
-│   ├── template.strada          # Template rendering engine (~940 lines)
-│   ├── static.strada            # Static file serving (~590 lines)
-│   ├── fastcgi.strada           # FastCGI protocol (~660 lines)
-│   ├── validation.strada        # Input validation helpers (~500 lines)
-│   └── mime.strada              # MIME type mapping (~46 lines)
-├── lib/                          # Extensions
-│   ├── compress.strada          # Compression utilities
-│   ├── perl/                    # Perl handlers (embedded interpreter; `make`, `make test`)
-│   └── perla/                   # Experimental Perla prototype (not maintained)
+├── src/main.strada              # The cannoli program: CLI parsing
+├── lib/                         # The framework; exactly this is the pacco package
+│   ├── Cannoli.strada              # OOP request/response wrapper; `use Cannoli;` loads everything below
+│   ├── Cannoli/App.strada          # Application framework API
+│   ├── Cannoli/Server.strada       # Preforking HTTP server, connection layer, scoreboard
+│   ├── Cannoli/Router.strada       # URL routing engine, middleware
+│   ├── Cannoli/Request.strada      # HTTP request parsing, path normalisation
+│   ├── Cannoli/Response.strada     # HTTP response building
+│   ├── Cannoli/WebSocket.strada    # WebSocket protocol
+│   ├── Cannoli/TLS.strada          # TLS transport over Strada's ssl module
+│   ├── Cannoli/Edge.strada         # Locations, access rules, rewrites (nginx-style pipeline)
+│   ├── Cannoli/Proxy.strada        # Reverse proxy, load balancing
+│   ├── Cannoli/Http2.strada        # HTTP/2
+│   ├── Cannoli/Http3.strada        # HTTP/3
+│   ├── Cannoli/VMApp.strada        # Interpreted applications
+│   ├── Cannoli/CGI.strada          # CGI mode
+│   ├── Cannoli/FastCGI.strada      # FastCGI protocol
+│   ├── Cannoli/Config.strada       # Configuration file parser + validation
+│   ├── Cannoli/Log.strada          # Logging, rotation
+│   ├── Cannoli/Session.strada      # Session management
+│   ├── Cannoli/Template.strada     # Template rendering engine
+│   ├── Cannoli/Static.strada       # Static file serving
+│   ├── Cannoli/Validation.strada   # Input validation helpers
+│   ├── Cannoli/Mime.strada         # MIME type mapping
+│   └── Cannoli/Compress.strada     # gzip / deflate / brotli
+├── contrib/                     # Service files; perl/ (Perl handlers, `make`), perla/ (not maintained)
 ├── examples/                     # Example applications
 ├── t/                            # Test suite
-├── build/                        # Build artifacts
+├── build/                        # HTTP/3 libraries (`make quic-deps`)
 ├── Makefile                      # Build configuration
+├── pacco.toml                    # Package description (pacco check, pacco publish)
 └── cannoli                       # Compiled binary
 ```
 
@@ -124,31 +129,40 @@ $obj->method();
 ```
 main.strada
     ↓
-app.strada
+App.strada
     ↓
 ┌───────────────────────────────────────────┐
-│           server.strada                    │
+│           Server.strada                    │
 │  (preforking, socket handling, SSL)        │
 └───────────────────────────────────────────┘
     ↓                    ↓
-router.strada       config.strada
+Router.strada       Config.strada
     ↓
 ┌───────────────┐  ┌───────────────┐
-│request.strada │  │response.strada│
+│Request.strada │  │Response.strada│
 └───────────────┘  └───────────────┘
          ↓
-cannoli_obj.strada (OOP wrapper)
+Cannoli.strada (OOP wrapper)
          ↓
 ┌─────────────────────────────────────┐
 │ Supporting modules:                  │
-│ - log.strada (logging)               │
-│ - session.strada (sessions)          │
-│ - template.strada (templating)       │
-│ - static.strada (file serving)       │
-│ - fastcgi.strada (FastCGI protocol)  │
-│ - validation.strada (input checks)   │
+│ - Log.strada (logging)               │
+│ - Session.strada (sessions)          │
+│ - Template.strada (templating)       │
+│ - Static.strada (file serving)       │
+│ - FastCGI.strada (FastCGI protocol)  │
+│ - Validation.strada (input checks)   │
 └─────────────────────────────────────┘
 ```
+
+### Modules
+
+Every file in `lib/` is an ordinary Strada module: `package Cannoli::Server;`,
+functions named without a prefix (`func wait_fd`, called from other modules as
+`Cannoli::Server::wait_fd(...)`), and a `use` line for each module it calls.
+Do not write C names (`func Cannoli_Server_x`): the compiler cannot find such
+a function from another module. Only modules go into `lib/`: pacco installs all
+of it. `t/*.strada` must run on their own (`pacco check` runs them).
 
 ### Process Model
 
@@ -205,7 +219,7 @@ cannoli_obj.strada (OOP wrapper)
 
 ---
 
-### 2. server.strada (HTTP Server Core)
+### 2. Server.strada (HTTP Server Core)
 
 **Purpose:** Preforking HTTP server implementation.
 
@@ -256,7 +270,7 @@ string is never parsed for `STATUS:` / `REDIRECT:` / `RESPONSE:` unless
 `app.library_prefixes = 1` (the old interface: user-controlled text could
 steer the response). A library that fails to load or init stops startup.
 
-**Interpreted applications** (`src/vmapp.strada`, `Cannoli::VMApp`). A
+**Interpreted applications** (`lib/Cannoli/VMApp.strada`, `Cannoli::VMApp`). A
 library path ending in `.strada` is loaded into the Strada VM linked into
 the binary (`use Eval;`): the script is evaluated once, code references to
 its hooks (`\&cannoli_dispatch`, ...) are fetched and called directly
@@ -278,8 +292,8 @@ progress for `server.handler_timeout`. `$c->long_running()` (called by
 Keep-alive: `server.keep_alive_requests` per connection, and a classic
 worker closes after the response while `others_waiting()`.
 
-**nginx-style pipeline** (`src/edge.strada`, `src/proxy.strada`,
-`src/http2.strada`). `Config::parse_file` keeps sections with an argument
+**nginx-style pipeline** (`lib/Cannoli/Edge.strada`, `lib/Cannoli/Proxy.strada`,
+`lib/Cannoli/Http2.strada`). `Config::parse_file` keeps sections with an argument
 (`[location /x]`, `[upstream a]`, `[vhost h]`, ...) as ordered blocks in
 `$config{"_blocks"}` (repeated keys kept). Nested locations:
 `[location OUTER > INNER]` attaches INNER to OUTER's `children` (lookup
@@ -308,7 +322,7 @@ tunnels half-close (`shutdown_write`). `server.aio`: `Server::aio_chunk`
 Makefile (crypt, brotlienc, nghttp2). Tests: `t/test_edge.sh`,
 `t/test_edge_tls.sh`, `t/test_http2.sh`.
 
-HTTP/3 (`src/http3.strada`, `CANNOLI_HAVE_HTTP3`): ngtcp2 + nghttp3 over
+HTTP/3 (`lib/Cannoli/Http3.strada`, `CANNOLI_HAVE_HTTP3`): ngtcp2 + nghttp3 over
 GnuTLS (static, `make quic-deps` -> `build/quic`, `tools/build_quic.sh`),
 separate from the OpenSSL TCP TLS. `server.http3` binds one SO_REUSEPORT
 UDP socket per "cannoli [quic]" process (`bind_quic` / `spawn_quic`,
@@ -349,7 +363,7 @@ is enforced at the top of `Server::dispatch`. `auth_request`
 `_orig_method`); `auth_request_set` fills `$ctx->{"set"}` and
 `$req{"_vars"}` (`$c->var()`).
 
-**CGI mode** (`src/cgi.strada`, `Cannoli::CGI`; `--cgi`, or automatic when
+**CGI mode** (`lib/Cannoli/CGI.strada`, `Cannoli::CGI`; `--cgi`, or automatic when
 `GATEWAY_INTERFACE=CGI/x`). One request per process: `capture_stdout()`
 moves the real stdout aside and points fd 1 at stderr before anything is
 printed (main does it first thing), the request is built from the
@@ -377,7 +391,7 @@ accept).
 
 ---
 
-### 3. router.strada (URL Routing)
+### 3. Router.strada (URL Routing)
 
 **Purpose:** URL pattern matching and request dispatching.
 
@@ -426,7 +440,7 @@ accept).
 
 ---
 
-### 4. request.strada (Request Parsing)
+### 4. Request.strada (Request Parsing)
 
 **Purpose:** Parse raw HTTP requests into structured hash. `path` is
 normalised (`normalize_path`: unreserved escapes decoded, dot segments
@@ -470,7 +484,7 @@ resolved, slashes merged); the spelling as sent is in `raw_path`.
 
 ---
 
-### 5. response.strada (Response Building)
+### 5. Response.strada (Response Building)
 
 **Purpose:** Build HTTP responses.
 
@@ -506,7 +520,7 @@ resolved, slashes merged); the spelling as sent is in `raw_path`.
 
 ---
 
-### 6. cannoli_obj.strada (OOP Interface)
+### 6. Cannoli.strada (OOP Interface)
 
 **Purpose:** Provides an object-oriented interface for request/response handling, matching the Perl Cannoli API.
 
@@ -564,7 +578,7 @@ func handle_api(scalar $c) hash {
 
 ---
 
-### 7. app.strada (Application Framework)
+### 7. App.strada (Application Framework)
 
 **Purpose:** High-level API for building applications.
 
@@ -598,7 +612,7 @@ func main() int {
 
 ---
 
-### 8. config.strada (Configuration)
+### 8. Config.strada (Configuration)
 
 **Purpose:** Parse INI-style configuration files.
 
@@ -633,7 +647,7 @@ level = info
 - `server.host`, `server.port`, `server.workers`, `server.max_requests`, `server.timeout`
 - `server.header_timeout`, `server.body_min_rate`, `server.write_timeout`, `server.keep_alive_timeout`, `server.shutdown_timeout`
 - `server.handler_timeout` (stuck-worker kill, 0 = off), `server.keep_alive_requests`
-- `server.body_spool_size` / `body_spool_dir` / `body_in_memory`: Content-Length bodies over the size are received into a 0600 temp file (`spool_*` in server.strada), loaded before dispatch unless `body_in_memory = 0` (then `$req{"body_file"}` / `$c->body_file()`); chunked and FastCGI bodies stay in memory
+- `server.body_spool_size` / `body_spool_dir` / `body_in_memory`: Content-Length bodies over the size are received into a 0600 temp file (`spool_*` in Server.strada), loaded before dispatch unless `body_in_memory = 0` (then `$req{"body_file"}` / `$c->body_file()`); chunked and FastCGI bodies stay in memory
 - `app.library_prefixes` (old library return-string interface), `log.rotate_size`, `log.rotate_keep`
 - Values may be followed by ` # comment`; a `#` inside a value is kept (`Config::strip_comment`)
 - `server.pid_file`, `server.user`, `server.group`, `server.trusted_proxies`, `server.request_id`, `server.tokens`
@@ -648,7 +662,7 @@ level = info
 
 ---
 
-### 9. log.strada (Logging)
+### 9. Log.strada (Logging)
 
 **Purpose:** Error and access logging with multiple output targets.
 
@@ -678,7 +692,7 @@ level = info
 
 ---
 
-### 10. session.strada (Session Management)
+### 10. Session.strada (Session Management)
 
 **Purpose:** File-based session storage.
 
@@ -706,7 +720,7 @@ directory (`.cleanup` marker).
 
 ---
 
-### 11. template.strada (Template Engine)
+### 11. Template.strada (Template Engine)
 
 **Purpose:** Mustache-like template rendering.
 
@@ -838,7 +852,7 @@ sudo ./cannoli -c /etc/cannoli.conf --pid-file /run/cannoli.pid --user www-data
 ```
 
 **TLS implementation.** TLS goes through Strada's `ssl` module
-(`lib/ssl.strada`), compiled into the binary and wrapped by `src/tls.strada`
+(`lib/ssl.strada`), compiled into the binary and wrapped by `lib/Cannoli/TLS.strada`
 (`Cannoli::TLS`); OpenSSL is linked automatically. There is no separate SSL
 library to load (`libstrada_ssl.so` / `STRADA_SSL_LIB` are gone -- Strada no
 longer ships that C library). The HTTPS listener binds the configured
@@ -879,7 +893,7 @@ Test files:
 - `test_auth_request.sh` - `auth_request`: allow/401/403, `auth_request_set`, `internal`, library checks
 - `test_http2.sh` / `test_http3.sh` - HTTP/2 (nghttp2) and HTTP/3 (QUIC; needs aioquic, Chrome optional)
 - `test_vm.sh` - interpreted applications (`--library app.strada`): requests, reload, errors, loop workers, memory
-- `test_perl.sh` - the Perl library (skipped until `cd lib/perl && make`)
+- `test_perl.sh` - the Perl library (skipped until `cd contrib/perl && make`)
 - `test_hardening.sh` / `test_hardening_loop.sh` - Live timeouts, smuggling inputs, 100-continue, pid file (classic / loop workers)
 - `test_tls.sh` - classic+loop x HTTP+HTTPS smoke test (skips without openssl / SSL lib)
 - `test_websocket.sh` - WebSockets from a library over ws/wss, classic + loop (echo, idle, close, protocol errors)
@@ -898,7 +912,7 @@ uses it, lives in its own repository (strada-lang/terminale).
 worker slots and a per-address table in one MAP_SHARED mapping created by the
 master before fork (atomic ops, no locks); `/__admin/metrics` and the health
 check read it. `reload_config` (SIGHUP) re-reads the config file via
-`apply_settings`; `src/tls.strada` `configure()` sets chain/min version/
+`apply_settings`; `lib/Cannoli/TLS.strada` `configure()` sets chain/min version/
 ciphers/ALPN on the ssl module's SSL_CTX (reached through a verified struct
 prefix -- the ssl module has no API for it yet).
 
@@ -928,23 +942,29 @@ prefix -- the ssl module has no API for it yet).
 
 ## File Size Reference
 
-| File | Lines | Purpose |
-|------|-------|---------|
-| server.strada | ~3,500 | Preforking HTTP server, connection layer, scoreboard |
-| cannoli_obj.strada | ~1,770 | OOP request/response wrapper |
-| request.strada | ~1,180 | HTTP request parsing, path normalisation |
-| template.strada | ~940 | Template rendering engine |
-| router.strada | ~910 | URL routing engine, middleware |
-| websocket.strada | ~750 | WebSocket protocol |
-| response.strada | ~700 | HTTP response building |
-| fastcgi.strada | ~660 | FastCGI protocol |
-| main.strada | ~590 | Entry point, CLI parsing |
-| static.strada | ~590 | Static file serving |
-| log.strada | ~570 | Logging, rotation |
-| validation.strada | ~500 | Input validation helpers |
-| session.strada | ~480 | Session management |
-| config.strada | ~480 | Configuration file parser + validation |
-| app.strada | ~260 | Application framework API |
-| tls.strada | ~190 | TLS transport over Strada's ssl module |
-| mime.strada | ~46 | MIME type mapping |
-| **Total** | **~14,100** | |
+| File | Lines |
+|------|-------|
+| lib/Cannoli/Server.strada | 4474 |
+| lib/Cannoli/Proxy.strada | 2187 |
+| lib/Cannoli.strada | 1914 |
+| lib/Cannoli/Edge.strada | 1616 |
+| lib/Cannoli/Http3.strada | 1420 |
+| lib/Cannoli/Request.strada | 1177 |
+| lib/Cannoli/Template.strada | 937 |
+| lib/Cannoli/Router.strada | 917 |
+| lib/Cannoli/WebSocket.strada | 750 |
+| lib/Cannoli/Response.strada | 719 |
+| lib/Cannoli/FastCGI.strada | 709 |
+| src/main.strada | 623 |
+| lib/Cannoli/TLS.strada | 615 |
+| lib/Cannoli/Http2.strada | 604 |
+| lib/Cannoli/Static.strada | 601 |
+| lib/Cannoli/Log.strada | 593 |
+| lib/Cannoli/Config.strada | 532 |
+| lib/Cannoli/Validation.strada | 503 |
+| lib/Cannoli/Session.strada | 486 |
+| lib/Cannoli/Compress.strada | 307 |
+| lib/Cannoli/VMApp.strada | 280 |
+| lib/Cannoli/App.strada | 277 |
+| lib/Cannoli/CGI.strada | 214 |
+| lib/Cannoli/Mime.strada | 46 |

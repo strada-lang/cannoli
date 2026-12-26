@@ -16,10 +16,15 @@
 */
 package Cannoli::Static;
 
+use Cannoli::Compress;
+use Cannoli::Mime;
+use Cannoli::Request;
+use Cannoli::Response;
+
 
 # cannoli/src/static.strada - Static file server
 
-func Cannoli_Static_new() scalar {
+func new() scalar {
     my hash %s = ();
     $s{"document_root"} = ".";
     $s{"index_files"} = "index.html,index.htm";
@@ -34,7 +39,7 @@ func Cannoli_Static_new() scalar {
     return \%s;
 }
 
-func Cannoli_Static_prefix_matches(str $url, str $prefix) int {
+func prefix_matches(str $url, str $prefix) int {
     my int $plen = length($prefix);
     my int $ulen = length($url);
     if ($plen == 0 || $ulen < $plen) { return 0; }
@@ -44,7 +49,7 @@ func Cannoli_Static_prefix_matches(str $url, str $prefix) int {
     return 0;
 }
 
-func Cannoli_Static_base_path(scalar $srv, str $url) str {
+func base_path(scalar $srv, str $url) str {
     my scalar $aliases = $srv->{"aliases"};
     my array @keys = keys(%{$aliases});
     my str $best = "";
@@ -64,7 +69,7 @@ func Cannoli_Static_base_path(scalar $srv, str $url) str {
     return $srv->{"document_root"};
 }
 
-func Cannoli_Static_resolve_path(scalar $srv, str $url) str {
+func resolve_path(scalar $srv, str $url) str {
     my scalar $aliases = $srv->{"aliases"};
     my array @keys = keys(%{$aliases});
     my str $best = "";
@@ -92,7 +97,7 @@ func Cannoli_Static_resolve_path(scalar $srv, str $url) str {
     return $srv->{"document_root"} . $url;
 }
 
-func Cannoli_Static_is_safe(str $path) int {
+func is_safe(str $path) int {
     if (length($path) == 0) { return 0; }
     if (substr($path, 0, 1) ne "/") { return 0; }
 
@@ -112,7 +117,7 @@ func Cannoli_Static_is_safe(str $path) int {
     return 1;
 }
 
-func Cannoli_Static_percent_decode_path(str $s) str {
+func percent_decode_path(str $s) str {
     my str $result = "";
     my int $i = 0;
     while ($i < length($s)) {
@@ -132,7 +137,7 @@ func Cannoli_Static_percent_decode_path(str $s) str {
     return $result;
 }
 
-func Cannoli_Static_is_under_root(str $path, str $root) int {
+func is_under_root(str $path, str $root) int {
     my scalar $real_path_sv = core::realpath($path);
     my scalar $real_root_sv = core::realpath($root);
     if (!defined($real_path_sv) || !defined($real_root_sv)) { return 0; }
@@ -149,7 +154,7 @@ func Cannoli_Static_is_under_root(str $path, str $root) int {
     return 0;
 }
 
-func Cannoli_Static_url_encode_component(str $s) str {
+func url_encode_component(str $s) str {
     my str $hex = "0123456789ABCDEF";
     my str $result = "";
     my int $i = 0;
@@ -172,7 +177,7 @@ func Cannoli_Static_url_encode_component(str $s) str {
     return $result;
 }
 
-func Cannoli_Static_find_index(scalar $srv, str $dir) str {
+func find_index(scalar $srv, str $dir) str {
     my str $idx_list = $srv->{"index_files"};
     my array @idx = split(",", $idx_list);
     my int $i = 0;
@@ -185,7 +190,7 @@ func Cannoli_Static_find_index(scalar $srv, str $dir) str {
     return "";
 }
 
-func Cannoli_Static_format_size(int $size) str {
+func format_size(int $size) str {
     if ($size < 1024) {
         return $size . " B";
     }
@@ -201,7 +206,7 @@ func Cannoli_Static_format_size(int $size) str {
     return $gb . " GB";
 }
 
-func Cannoli_Static_dir_listing(str $dir, str $url) str {
+func dir_listing(str $dir, str $url) str {
     my str $safe_url = Cannoli::Response::html_escape($url);
     my str $html = "<!DOCTYPE html>\n<html>\n<head>\n";
     $html = $html . "<title>Index of " . $safe_url . "</title>\n";
@@ -260,14 +265,14 @@ func Cannoli_Static_dir_listing(str $dir, str $url) str {
     return $html;
 }
 
-func Cannoli_Static_header(scalar $headers, str $name) str {
+func header(scalar $headers, str $name) str {
     if (!defined($headers)) { return ""; }
     my str $key = lc($name);
     if (exists($headers->{$key})) { return "" . $headers->{$key}; }
     return "";
 }
 
-func Cannoli_Static_http_date(int $epoch) str {
+func http_date(int $epoch) str {
     my hash %tm = core::gmtime($epoch);
     return core::strftime("%a, %d %b %Y %H:%M:%S GMT", %tm);
 }
@@ -279,7 +284,7 @@ __C__ {
 
 # Strong validator from inode, size and the nanosecond mtime: an edit within
 # the same second that keeps the size still changes it.
-func Cannoli_Static_file_etag(str $path) str {
+func file_etag(str $path) str {
     my str $tag = "";
     __C__ {
         char *p = strada_to_str(path);
@@ -303,7 +308,7 @@ func Cannoli_Static_file_etag(str $path) str {
 
 # Parse an HTTP-date (IMF-fixdate, RFC 850 or asctime form) to epoch
 # seconds; -1 if invalid.
-func Cannoli_Static_parse_http_date(str $value) int {
+func parse_http_date(str $value) int {
     my scalar $t = -1;
     __C__ {
         char *v = strada_to_str(value);
@@ -323,11 +328,11 @@ func Cannoli_Static_parse_http_date(str $value) int {
     return $t;
 }
 
-func Cannoli_Static_etag(int $size, int $mtime) str {
+func etag(int $size, int $mtime) str {
     return "\"" . $size . "-" . $mtime . "\"";
 }
 
-func Cannoli_Static_etag_matches(str $request_value, str $etag) int {
+func etag_matches(str $request_value, str $etag) int {
     if (trim($request_value) eq "*") { return 1; }
     foreach my str $candidate (split(",", $request_value)) {
         my str $tag = trim($candidate);
@@ -341,7 +346,7 @@ func Cannoli_Static_etag_matches(str $request_value, str $etag) int {
 # where ok is 1 (serve 206), 0 (unsatisfiable: 416) or -1 (ignore the header
 # and serve the whole file: another unit, several ranges, or bad syntax --
 # RFC 9110 14.2 lets a server ignore any Range it does not support).
-func Cannoli_Static_parse_range(str $value, int $size) scalar {
+func parse_range(str $value, int $size) scalar {
     my hash %out = {"ok" => -1, "start" => 0, "end" => 0};
     my str $raw = trim($value);
     if ($raw !~ /^bytes=([^,]+)$/i) { return \%out; }
@@ -377,7 +382,7 @@ func Cannoli_Static_parse_range(str $value, int $size) scalar {
 }
 
 # Types worth compressing (text-like formats; images/archives already are).
-func Cannoli_Static_compressible(str $mime) int {
+func compressible(str $mime) int {
     my str $m = lc($mime);
     if (substr($m, 0, 5) eq "text/") { return 1; }
     if (index($m, "json") >= 0 || index($m, "javascript") >= 0 || index($m, "xml") >= 0) { return 1; }
@@ -387,7 +392,7 @@ func Cannoli_Static_compressible(str $mime) int {
 }
 
 # Does Accept-Encoding allow $enc? ("gzip;q=0" refuses it; "*" accepts)
-func Cannoli_Static_accepts_encoding(str $header, str $enc) int {
+func accepts_encoding(str $header, str $enc) int {
     my int $star = 0;
     foreach my str $part (split(",", $header)) {
         my str $p = trim($part);
@@ -405,7 +410,7 @@ func Cannoli_Static_accepts_encoding(str $header, str $enc) int {
     return $star;
 }
 
-func Cannoli_Static_handle_request(scalar $srv, str $method, str $url, scalar $request_headers = undef) hash {
+func handle_request(scalar $srv, str $method, str $url, scalar $request_headers = undef) hash {
     my hash %res = ();
     if ($method ne "GET" && $method ne "HEAD") {
         return Cannoli::Response::method_not_allowed("GET, HEAD");
@@ -494,7 +499,7 @@ func Cannoli_Static_handle_request(scalar $srv, str $method, str $url, scalar $r
             }
             if (length($encoding) == 0 && $srv->{"gzip"} == 1 && $size >= 256 && $size <= 1048576) {
                 # brotli when this build has it and the client takes it
-                if (compress::have_brotli() == 1 && ::accepts_encoding($accept_enc, "br") == 1) {
+                if (Cannoli::Compress::have_brotli() == 1 && ::accepts_encoding($accept_enc, "br") == 1) {
                     $encoding = "br";
                 } elsif (::accepts_encoding($accept_enc, "gzip") == 1) {
                     $encoding = "gzip";   # compressed below, after the conditional check
@@ -551,7 +556,7 @@ func Cannoli_Static_handle_request(scalar $srv, str $method, str $url, scalar $r
         if (length($enc_file) > 0) {
             $encoded = slurp($enc_file);
         } else {
-            $encoded = $encoding eq "br" ? compress::brotli(slurp($fs)) : compress::gzip(slurp($fs));
+            $encoded = $encoding eq "br" ? Cannoli::Compress::brotli(slurp($fs)) : Cannoli::Compress::gzip(slurp($fs));
             if (core::byte_length($encoded) == 0 || core::byte_length($encoded) >= $size) {
                 $encoded = "";   # not worth it: send the identity bytes
             }

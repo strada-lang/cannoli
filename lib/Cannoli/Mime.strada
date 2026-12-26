@@ -19,7 +19,7 @@ package Cannoli::Mime;
 
 # cannoli/src/mime.strada - MIME type detection (minimal)
 
-func Cannoli_Mime_type(str $path) str {
+func type(str $path) str {
     my int $len = length($path);
     my int $i = $len - 1;
     my int $dot_pos = -1;

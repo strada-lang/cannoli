@@ -1,5 +1,7 @@
 /* Comprehensive regression tests for critical Cannoli bug fixes. */
 
+use Cannoli;
+
 func test_websocket_binary_frames() int {
     say("Testing WebSocket raw binary framing and UTF-8 unmasking...");
     my scalar $pipe = core::pipe();

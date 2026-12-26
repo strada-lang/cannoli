@@ -25,6 +25,9 @@
 # - Caching headers
 
 # Home page - shows all request headers
+
+use Cannoli;
+
 func handle_home(hash %req) hash {
     my str $html = "<!DOCTYPE html>\n<html>\n<head>\n";
     $html = $html . "<title>Headers Demo</title>\n";

@@ -3,6 +3,8 @@
 # target (default 2000). Each target must return normally on every input
 # and keep its invariants; a crash or a broken invariant fails the test.
 
+use Cannoli;
+
 my int $g_failed = 0;
 my int $g_seed = 12345;
 

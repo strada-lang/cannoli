@@ -1,3 +1,6 @@
+
+use Cannoli;
+
 func check_decode(str $wire, str $status, str $body, int $consumed) int {
     my scalar $got = Cannoli::Server::decode_chunked($wire, 1024, 1024);
     if ($got->{"status"} ne $status) {

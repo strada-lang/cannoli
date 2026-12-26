@@ -16,6 +16,11 @@
 */
 package Cannoli::Router;
 
+use Cannoli;
+use Cannoli::Log;
+use Cannoli::Response;
+use Cannoli::Server;
+
 
 # cannoli/src/router.strada - URL Router with regex support
 #
@@ -31,7 +36,7 @@ package Cannoli::Router;
 #   Cannoli::Router::post($router, "/api/submit", \&submit_handler);
 
 # Create a new router
-func Cannoli_Router_new() scalar {
+func new() scalar {
     my hash %router = ();
     $router{"routes"} = [];
     $router{"not_found_handler"} = undef;
@@ -43,27 +48,27 @@ func Cannoli_Router_new() scalar {
 }
 
 # Add global middleware (runs before route handler)
-func Cannoli_Router_use(scalar $router, scalar $middleware) void {
+func use(scalar $router, scalar $middleware) void {
     push(@{$router->{"global_middleware"}}, $middleware);
 }
 
 # Add global after-middleware (runs after route handler)
-func Cannoli_Router_use_after(scalar $router, scalar $middleware) void {
+func use_after(scalar $router, scalar $middleware) void {
     push(@{$router->{"after_middleware"}}, $middleware);
 }
 
 # Internal: Add a route
-func Cannoli_Router_add_route(scalar $router, str $method, str $pattern, scalar $handler) void {
+func add_route(scalar $router, str $method, str $pattern, scalar $handler) void {
     ::add_route_full($router, $method, $pattern, $handler, 0, undef);
 }
 
 # Internal: Add a route with Cannoli flag
-func Cannoli_Router_add_route_ex(scalar $router, str $method, str $pattern, scalar $handler, int $use_cannoli) void {
+func add_route_ex(scalar $router, str $method, str $pattern, scalar $handler, int $use_cannoli) void {
     ::add_route_full($router, $method, $pattern, $handler, $use_cannoli, undef);
 }
 
 # Internal: Add a route with Cannoli flag and middleware
-func Cannoli_Router_add_route_full(scalar $router, str $method, str $pattern, scalar $handler, int $use_cannoli, scalar $middleware) void {
+func add_route_full(scalar $router, str $method, str $pattern, scalar $handler, int $use_cannoli, scalar $middleware) void {
     my hash %route = ();
     $route{"method"} = $method;
     $route{"handler"} = $handler;
@@ -96,7 +101,7 @@ func Cannoli_Router_add_route_full(scalar $router, str $method, str $pattern, sc
 }
 
 # Check if pattern contains regex special characters
-func Cannoli_Router_contains_regex_chars(str $pattern) int {
+func contains_regex_chars(str $pattern) int {
     # Check for common regex patterns
     if (index($pattern, "(") >= 0) { return 1; }
     if (index($pattern, "[") >= 0) { return 1; }
@@ -111,13 +116,13 @@ func Cannoli_Router_contains_regex_chars(str $pattern) int {
 }
 
 # Check if pattern contains named parameters (e.g., :id, :name)
-func Cannoli_Router_contains_named_params(str $pattern) int {
+func contains_named_params(str $pattern) int {
     if (index($pattern, ":") >= 0) { return 1; }
     return 0;
 }
 
 # Extract parameter names from pattern (e.g., "/users/:id/posts/:post_id" -> ["id", "post_id"])
-func Cannoli_Router_extract_param_names(str $pattern) scalar {
+func extract_param_names(str $pattern) scalar {
     my array @names = ();
     my int $len = length($pattern);
     my int $i = 0;
@@ -151,7 +156,7 @@ func Cannoli_Router_extract_param_names(str $pattern) scalar {
 }
 
 # Convert named params to regex: "/users/:id/posts/:post_id" -> "/users/([^/]+)/posts/([^/]+)"
-func Cannoli_Router_convert_named_params(str $pattern) str {
+func convert_named_params(str $pattern) str {
     my str $result = "";
     my int $len = length($pattern);
     my int $i = 0;
@@ -182,49 +187,49 @@ func Cannoli_Router_convert_named_params(str $pattern) str {
 }
 
 # Add GET route
-func Cannoli_Router_get(scalar $router, str $pattern, scalar $handler) void {
+func get(scalar $router, str $pattern, scalar $handler) void {
     ::add_route($router, "GET", $pattern, $handler);
 }
 
 # Add POST route
-func Cannoli_Router_post(scalar $router, str $pattern, scalar $handler) void {
+func post(scalar $router, str $pattern, scalar $handler) void {
     ::add_route($router, "POST", $pattern, $handler);
 }
 
 # Add PUT route
-func Cannoli_Router_put(scalar $router, str $pattern, scalar $handler) void {
+func put(scalar $router, str $pattern, scalar $handler) void {
     ::add_route($router, "PUT", $pattern, $handler);
 }
 
 # Add DELETE route
-func Cannoli_Router_delete_route(scalar $router, str $pattern, scalar $handler) void {
+func delete_route(scalar $router, str $pattern, scalar $handler) void {
     ::add_route($router, "DELETE", $pattern, $handler);
 }
 
 # Add route for any method
-func Cannoli_Router_any(scalar $router, str $pattern, scalar $handler) void {
+func any(scalar $router, str $pattern, scalar $handler) void {
     ::add_route($router, "*", $pattern, $handler);
 }
 
 # Set 404 handler
-func Cannoli_Router_set_not_found(scalar $router, scalar $handler) void {
+func set_not_found(scalar $router, scalar $handler) void {
     $router->{"not_found_handler"} = $handler;
 }
 
 # Set error handler (generic catch-all)
-func Cannoli_Router_set_error_handler(scalar $router, scalar $handler) void {
+func set_error_handler(scalar $router, scalar $handler) void {
     $router->{"error_handler"} = $handler;
 }
 
 # Set error handler for specific status code (404, 500, etc.)
-func Cannoli_Router_set_error_code_handler(scalar $router, int $code, scalar $handler) void {
+func set_error_code_handler(scalar $router, int $code, scalar $handler) void {
     my scalar $handlers = $router->{"error_code_handlers"};
     my str $code_key = "" . $code;
     $handlers->{$code_key} = $handler;
 }
 
 # Get error handler for a specific code
-func Cannoli_Router_get_error_handler(scalar $router, int $code) scalar {
+func get_error_handler(scalar $router, int $code) scalar {
     my scalar $handlers = $router->{"error_code_handlers"};
     my str $code_key = "" . $code;
     if (exists(%{$handlers}, $code_key)) {
@@ -238,32 +243,32 @@ func Cannoli_Router_get_error_handler(scalar $router, int $code) scalar {
 #
 
 # Add GET route with Cannoli handler
-func Cannoli_Router_get_c(scalar $router, str $pattern, scalar $handler) void {
+func get_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "GET", $pattern, $handler, 1);
 }
 
 # Add POST route with Cannoli handler
-func Cannoli_Router_post_c(scalar $router, str $pattern, scalar $handler) void {
+func post_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "POST", $pattern, $handler, 1);
 }
 
 # Add PUT route with Cannoli handler
-func Cannoli_Router_put_c(scalar $router, str $pattern, scalar $handler) void {
+func put_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "PUT", $pattern, $handler, 1);
 }
 
 # Add DELETE route with Cannoli handler
-func Cannoli_Router_delete_c(scalar $router, str $pattern, scalar $handler) void {
+func delete_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "DELETE", $pattern, $handler, 1);
 }
 
 # Add PATCH route with Cannoli handler
-func Cannoli_Router_patch_c(scalar $router, str $pattern, scalar $handler) void {
+func patch_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "PATCH", $pattern, $handler, 1);
 }
 
 # Add route for any method with Cannoli handler
-func Cannoli_Router_any_c(scalar $router, str $pattern, scalar $handler) void {
+func any_c(scalar $router, str $pattern, scalar $handler) void {
     ::add_route_ex($router, "*", $pattern, $handler, 1);
 }
 
@@ -272,37 +277,37 @@ func Cannoli_Router_any_c(scalar $router, str $pattern, scalar $handler) void {
 #
 
 # Add GET route with Cannoli handler and middleware
-func Cannoli_Router_get_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func get_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "GET", $pattern, $handler, 1, $middleware);
 }
 
 # Add POST route with Cannoli handler and middleware
-func Cannoli_Router_post_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func post_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "POST", $pattern, $handler, 1, $middleware);
 }
 
 # Add PUT route with Cannoli handler and middleware
-func Cannoli_Router_put_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func put_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "PUT", $pattern, $handler, 1, $middleware);
 }
 
 # Add DELETE route with Cannoli handler and middleware
-func Cannoli_Router_delete_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func delete_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "DELETE", $pattern, $handler, 1, $middleware);
 }
 
 # Add PATCH route with Cannoli handler and middleware
-func Cannoli_Router_patch_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func patch_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "PATCH", $pattern, $handler, 1, $middleware);
 }
 
 # Add route for any method with Cannoli handler and middleware
-func Cannoli_Router_any_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
+func any_m(scalar $router, str $pattern, scalar $handler, scalar $middleware) void {
     ::add_route_full($router, "*", $pattern, $handler, 1, $middleware);
 }
 
 # Match a request against routes and return the matching route
-func Cannoli_Router_match(scalar $router, scalar $req) scalar {
+func match(scalar $router, scalar $req) scalar {
     my str $method = $req->{"method"};
     my str $path = $req->{"path"};
     my scalar $routes = $router->{"routes"};
@@ -380,7 +385,7 @@ func Cannoli_Router_match(scalar $router, scalar $req) scalar {
 # $idx: current index in middleware array
 # $final_handler: the route handler to call after all middleware
 # $after_mw: array of after-middleware functions to run before building response
-func Cannoli_Router_invoke_cannoli_handler(scalar $handler, scalar $c, scalar $after_mw) hash {
+func invoke_cannoli_handler(scalar $handler, scalar $c, scalar $after_mw) hash {
     defined($after_mw);   # after-middleware runs in dispatch, once, on every path
     my scalar $ret = $handler->($c);
 
@@ -398,7 +403,7 @@ func Cannoli_Router_invoke_cannoli_handler(scalar $handler, scalar $c, scalar $a
 # Run after-middleware once the response is decided -- including when a
 # middleware short-circuited the chain -- and carry any response headers it
 # set on $c into the response that won.
-func Cannoli_Router_run_after_middleware(scalar $after_mw, scalar $c, scalar $res) hash {
+func run_after_middleware(scalar $after_mw, scalar $c, scalar $res) hash {
     if (!defined($after_mw) || scalar(@{$after_mw}) == 0) { return %{$res}; }
     my hash %before = ();
     my scalar $hdrs = $c->{"_res_headers"};
@@ -425,7 +430,7 @@ func Cannoli_Router_run_after_middleware(scalar $after_mw, scalar $c, scalar $re
     return %{$res};
 }
 
-func Cannoli_Router_run_middleware_chain(scalar $middlewares, scalar $c, int $idx, scalar $final_handler, scalar $after_mw = undef) hash {
+func run_middleware_chain(scalar $middlewares, scalar $c, int $idx, scalar $final_handler, scalar $after_mw = undef) hash {
     my int $num_middleware = scalar(@{$middlewares});
 
     # If we've run all middleware, call the final handler and after-middleware
@@ -446,7 +451,7 @@ func Cannoli_Router_run_middleware_chain(scalar $middlewares, scalar $c, int $id
 }
 
 # Dispatch a request to the appropriate handler (with middleware support)
-func Cannoli_Router_dispatch(scalar $router, scalar $req) hash {
+func dispatch(scalar $router, scalar $req) hash {
     my scalar $match_result = ::match($router, $req);
 
     if (!defined($match_result)) {
@@ -569,7 +574,7 @@ func Cannoli_Router_dispatch(scalar $router, scalar $req) hash {
 }
 
 # Print all registered routes (for debugging)
-func Cannoli_Router_dump_routes(scalar $router) void {
+func dump_routes(scalar $router) void {
     say("=== Registered Routes ===");
     my scalar $routes = $router->{"routes"};
     my int $num_routes = scalar(@{$routes});
@@ -616,7 +621,7 @@ func Cannoli_Router_dump_routes(scalar $router) void {
 }
 
 # Group routes under a common prefix
-func Cannoli_Router_group(scalar $router, str $prefix, scalar $setup_func) void {
+func group(scalar $router, str $prefix, scalar $setup_func) void {
     # Create a sub-router that prefixes all patterns
     my scalar $sub_router = ::new();
 
@@ -638,7 +643,7 @@ func Cannoli_Router_group(scalar $router, str $prefix, scalar $setup_func) void 
 }
 
 # Guess content type from file extension
-func Cannoli_Router_guess_content_type(str $filename) str {
+func guess_content_type(str $filename) str {
     my str $ext = core::file_ext($filename);
 
     if ($ext eq "html" || $ext eq "htm") { return "text/html; charset=utf-8"; }
@@ -663,8 +668,8 @@ func Cannoli_Router_guess_content_type(str $filename) str {
 # ============================================================
 
 # Compression middleware - automatically compresses responses
-# Usage: Cannoli::Router::use($router, \&Cannoli_Router_compression_middleware);
-func Cannoli_Router_compression_middleware(scalar $c, scalar $next_fn) hash {
+# Usage: Cannoli::Router::use($router, \&Cannoli::Router::compression_middleware);
+func compression_middleware(scalar $c, scalar $next_fn) hash {
     # Enable auto-compression based on Accept-Encoding
     $c->auto_compress();
 
@@ -673,8 +678,8 @@ func Cannoli_Router_compression_middleware(scalar $c, scalar $next_fn) hash {
 }
 
 # Logging middleware - logs all requests
-# Usage: Cannoli::Router::use($router, \&Cannoli_Router_logging_middleware);
-func Cannoli_Router_logging_middleware(scalar $c, scalar $next_fn) hash {
+# Usage: Cannoli::Router::use($router, \&Cannoli::Router::logging_middleware);
+func logging_middleware(scalar $c, scalar $next_fn) hash {
     my str $method = $c->method();
     my str $path = $c->path();
     my str $remote = $c->remote_addr();
@@ -688,7 +693,7 @@ func Cannoli_Router_logging_middleware(scalar $c, scalar $next_fn) hash {
 
 # CORS middleware - adds CORS headers
 # Usage: Cannoli::Router::use($router, Cannoli::Router::cors_middleware("*"));
-func Cannoli_Router_cors_middleware(str $origin) scalar {
+func cors_middleware(str $origin) scalar {
     return func (scalar $c, scalar $next_fn) {
         # Add CORS headers
         $c->set_header("Access-Control-Allow-Origin", $origin);
@@ -706,8 +711,8 @@ func Cannoli_Router_cors_middleware(str $origin) scalar {
 }
 
 # Session middleware - ensures session is saved after request
-# Usage: Cannoli::Router::use_after($router, \&Cannoli_Router_session_middleware);
-func Cannoli_Router_session_middleware(scalar $c) void {
+# Usage: Cannoli::Router::use_after($router, \&Cannoli::Router::session_middleware);
+func session_middleware(scalar $c) void {
     # Save session if it was accessed
     $c->session_save();
 }
@@ -729,7 +734,7 @@ my int $g_rate_limits_swept = 0;
 
 # Count one request for $limit_key in the current window. Returns
 # {"count" => N, "reset_at" => epoch second the window ends}.
-func Cannoli_Router_rate_count(str $limit_key, int $window) scalar {
+func rate_count(str $limit_key, int $window) scalar {
     my int $now = core::time();
     if ($window < 1) { $window = 1; }
     my int $shared = Cannoli::Server::sb_count("rl|" . $limit_key, $window);
@@ -766,7 +771,7 @@ func Cannoli_Router_rate_count(str $limit_key, int $window) scalar {
 #   Cannoli::Router::use($router, Cannoli::Router::rate_limit(100, 60));  # 100 req/min
 #   Cannoli::Router::use($router, Cannoli::Router::rate_limit(10, 60, "api"));  # 10 req/min for API
 #
-func Cannoli_Router_rate_limit(int $requests, int $window, str $key) scalar {
+func rate_limit(int $requests, int $window, str $key) scalar {
     if (length($key) == 0) {
         $key = "default";
     }
@@ -807,7 +812,7 @@ func Cannoli_Router_rate_limit(int $requests, int $window, str $key) scalar {
 
 # Simple rate limit middleware with default key
 # Usage: Cannoli::Router::use($router, Cannoli::Router::rate_limit_simple(100, 60));  # 100 req/min
-func Cannoli_Router_rate_limit_simple(int $requests, int $window) scalar {
+func rate_limit_simple(int $requests, int $window) scalar {
     return ::rate_limit($requests, $window, "default");
 }
 
@@ -816,7 +821,7 @@ func Cannoli_Router_rate_limit_simple(int $requests, int $window) scalar {
 # manually in your middleware if needed.
 
 # Clear rate limit for an IP (useful for testing or after successful auth)
-func Cannoli_Router_rate_limit_clear(str $ip, str $key) void {
+func rate_limit_clear(str $ip, str $key) void {
     if (length($key) == 0) {
         $key = "default";
     }
@@ -829,7 +834,7 @@ func Cannoli_Router_rate_limit_clear(str $ip, str $key) void {
 }
 
 # Get current rate limit status for an IP
-func Cannoli_Router_rate_limit_status(str $ip, str $key) scalar {
+func rate_limit_status(str $ip, str $key) scalar {
     if (length($key) == 0) {
         $key = "default";
     }
@@ -851,7 +856,7 @@ func Cannoli_Router_rate_limit_status(str $ip, str $key) scalar {
 
 # Basic auth middleware with simple username/password check
 # Usage: Cannoli::Router::use($router, Cannoli::Router::basic_auth("admin", "secret", "Admin Area"));
-func Cannoli_Router_basic_auth(str $username, str $password, str $realm) scalar {
+func basic_auth(str $username, str $password, str $realm) scalar {
     if (length($realm) == 0) {
         $realm = "Protected Area";
     }
@@ -867,7 +872,7 @@ func Cannoli_Router_basic_auth(str $username, str $password, str $realm) scalar 
 # Basic auth middleware with validator callback
 # Usage: Cannoli::Router::use($router, Cannoli::Router::basic_auth_validate(\&check_user, "Members Only"));
 # Validator receives (username, password) and returns 1 if valid
-func Cannoli_Router_basic_auth_validate(scalar $validator, str $realm) scalar {
+func basic_auth_validate(scalar $validator, str $realm) scalar {
     if (length($realm) == 0) {
         $realm = "Protected Area";
     }
@@ -883,7 +888,7 @@ func Cannoli_Router_basic_auth_validate(scalar $validator, str $realm) scalar {
 # Basic auth middleware with user hash lookup
 # Usage: Cannoli::Router::use($router, Cannoli::Router::basic_auth_users(\%users, "Admin Panel"));
 # Users hash: {"username" => "password", ...}
-func Cannoli_Router_basic_auth_users(scalar $users, str $realm) scalar {
+func basic_auth_users(scalar $users, str $realm) scalar {
     if (length($realm) == 0) {
         $realm = "Protected Area";
     }

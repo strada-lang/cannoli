@@ -1,5 +1,7 @@
 /* Static HTTP validators, HEAD, and range response regressions. */
 
+use Cannoli;
+
 func make_server(str $root) scalar {
     my scalar $srv = Cannoli::Static::new();
     $srv->{"document_root"} = $root;

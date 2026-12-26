@@ -18,7 +18,7 @@
 # cannoli_perl.strada - Perl dispatch library for Cannoli
 #
 # Runs Perl handlers inside Cannoli. The handler receives a Cannoli object
-# (lib/perl/Cannoli.pm) with the request and builds the response on it.
+# (contrib/perl/Cannoli.pm) with the request and builds the response on it.
 #
 # Usage:
 #   cannoli --library ./cannoli_perl.so:script=/path/to/app.pl;handler=MyApp::handle
