@@ -1119,11 +1119,11 @@ func tls_options(scalar $loc, scalar $tg, str $host_header) scalar {
     return \%o;
 }
 
-func streamed(scalar $res, int $bytes, scalar $info) hash {
+func streamed(scalar $res, int $bytes, scalar $info) scalar {
     my hash %s = Cannoli::Response::sent($res->{"status"});
     $s{"_bytes"} = $bytes;
     $s{"_upstream"} = $info;
-    return %s;
+    return \%s;
 }
 
 func bad_gateway(int $code, scalar $info) scalar {
