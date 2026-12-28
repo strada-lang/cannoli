@@ -146,7 +146,7 @@ func print_help() void {
 }
 
 func print_version() void {
-    say("Cannoli 1.0.0");
+    say("Cannoli 1.0.1");
     say("A preforking web server and framework for Strada");
     say("Built with Strada");
 }
@@ -195,7 +195,7 @@ func handle_static_request(hash %req) hash {
 
 func handle_json(hash %req) hash {
     exists(%req, "__unused__");
-    my str $json = "{\"message\":\"Hello from Cannoli\",\"status\":\"ok\",\"version\":\"1.0.0\"}";
+    my str $json = "{\"message\":\"Hello from Cannoli\",\"status\":\"ok\",\"version\":\"1.0.1\"}";
     return Cannoli::Response::json(200, $json);
 }
 

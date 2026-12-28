@@ -1,6 +1,6 @@
 [package]
 name = "cannoli"
-version = "1.0.0"
+version = "1.0.1"
 description = "Preforking web server and framework: HTTP, HTTPS, WebSocket, FastCGI, routing, sessions, templates"
 license = "GPL-2.0"
 keywords = ["web", "server", "http", "framework"]
