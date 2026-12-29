@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ROOT/cannoli}"
 STRADA="${STRADA:-strada}"
 for tool in curl python3 xxd; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
-P=$(( 20000 + RANDOM % 20000 ))
+P=$(( 20000 + RANDOM % 12000 ))
 S="$(mktemp -d)"
 HPID=""
 cleanup() { [ -n "$HPID" ] && kill "$HPID" 2>/dev/null; rm -rf "$S"; }

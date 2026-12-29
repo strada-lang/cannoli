@@ -13,7 +13,7 @@ fail() { echo "  FAIL: $*"; FAILS=$((FAILS+1)); }
 C="$ROOT/t/data/fcgi_client.py"
 wait_up() { for _ in $(seq 1 50); do python3 "$C" "$1" /hello >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 
-PORT=$(( 20000 + RANDOM % 20000 ))
+PORT=$(( 20000 + RANDOM % 12000 ))
 "$BIN" --fastcgi --socket 127.0.0.1:$PORT --demo -w 2 > "$S/tcp.log" 2>&1 &
 MPID=$!
 wait_up 127.0.0.1:$PORT

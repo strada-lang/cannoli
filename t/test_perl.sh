@@ -7,7 +7,7 @@ BIN="${BIN:-$ROOT/cannoli}"
 LIB="${PERL_LIB:-$ROOT/contrib/perl/cannoli_perl.so}"
 [ -f "$LIB" ] || { echo "SKIP: $LIB not built (cd contrib/perl && make)"; exit 0; }
 for tool in curl python3 xxd; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
-P=$(( 20000 + RANDOM % 20000 ))
+P=$(( 20000 + RANDOM % 12000 ))
 S="$(mktemp -d)"
 stop() { for pid in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }
 cleanup() { stop $P; stop $((P+1)); rm -rf "$S"; }

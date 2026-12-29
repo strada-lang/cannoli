@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 for tool in curl python3 bc nc; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
 BIN="${BIN:-$ROOT/cannoli}"
 command -v openssl >/dev/null || { echo "SKIP: openssl not installed"; exit 0; }
-P1=$(( 20000 + RANDOM % 20000 )); P2=$((P1 + 1))
+P1=$(( 20000 + RANDOM % 12000 )); P2=$((P1 + 1))
 S="$(mktemp -d)"
 MPID=""
 cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; rm -rf "$S"; }

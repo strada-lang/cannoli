@@ -5,7 +5,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ROOT/cannoli}"
 for tool in curl python3 openssl nc; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
-P1=$(( 20000 + RANDOM % 20000 )); P2=$((P1 + 1))
+P1=$(( 20000 + RANDOM % 12000 )); P2=$((P1 + 1))
 S="$(mktemp -d)"; MPID=""; NPID=""
 cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; [ -n "$NPID" ] && kill "$NPID" 2>/dev/null; rm -rf "$S"; }
 trap cleanup EXIT

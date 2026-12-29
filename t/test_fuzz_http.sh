@@ -11,7 +11,7 @@ cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; rm -rf "$S"; }
 trap cleanup EXIT
 FAILS=0
 for LOOP in 0 1; do
-  PORT=$(( 20000 + RANDOM % 20000 ))
+  PORT=$(( 20000 + RANDOM % 12000 ))
   printf '[server]\nhost = 127.0.0.1\nport = %s\nworkers = 4\nloop_workers = %s\nheader_timeout = 3\ntimeout = 3\nmax_requests = 0\n' $PORT $LOOP > "$S/f.conf"
   "$BIN" --config "$S/f.conf" --demo > "$S/server.log" 2>&1 &
   MPID=$!

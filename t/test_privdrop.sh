@@ -7,7 +7,7 @@ BIN="${BIN:-$ROOT/cannoli}"
 [ "$(id -u)" = 0 ] || { echo "SKIP: not running as root (sudo $0)"; exit 0; }
 USER_NAME="${CANNOLI_TEST_USER:-nobody}"
 id "$USER_NAME" >/dev/null 2>&1 || { echo "SKIP: no user $USER_NAME"; exit 0; }
-PORT=$(( 20000 + RANDOM % 20000 ))
+PORT=$(( 20000 + RANDOM % 12000 ))
 S="$(mktemp -d)"; chmod 755 "$S"; MPID=""
 cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; rm -rf "$S"; }
 trap cleanup EXIT

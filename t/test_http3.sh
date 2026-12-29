@@ -11,7 +11,7 @@ H3PY="${H3PY:-python3}"
 for tool in curl openssl python3; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
 nm "$BIN" 2>/dev/null | grep -q ngtcp2_conn_server_new || { echo "SKIP: built without HTTP/3"; exit 0; }
 "$H3PY" -I -c "import aioquic" 2>/dev/null || { echo "SKIP: aioquic not installed (pip install aioquic; H3PY=/path/to/python)"; exit 0; }
-P=$(( 20000 + RANDOM % 15000 )); TP=$((P+1))
+P=$(( 20000 + RANDOM % 12000 )); TP=$((P+1))
 S="$(mktemp -d)"
 stop() { for pid in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }
 stopu() { for pid in $(ss -lunpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }

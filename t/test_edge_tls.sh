@@ -4,7 +4,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ROOT/cannoli}"
 for tool in curl python3 openssl; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
-P=$(( 20000 + RANDOM % 15000 ))
+P=$(( 20000 + RANDOM % 12000 ))
 S="$(mktemp -d)"
 stop() { for pid in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }
 cleanup() { for port in $P $((P+1)) $((P+2)); do stop $port; done; rm -rf "$S"; }

@@ -3,7 +3,7 @@ set -e
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/cannoli"
-PORT=$(( 20000 + RANDOM % 20000 ))
+PORT=$(( 20000 + RANDOM % 12000 ))
 TMP="$(mktemp -d)"
 MPID=""
 cleanup() { [ -n "$MPID" ] && kill -TERM "$MPID" 2>/dev/null || true; rm -rf "$TMP"; }

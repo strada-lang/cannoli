@@ -8,7 +8,7 @@
 #    loop made the same mistake and never saw its workers exit.
 CANNOLI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$CANNOLI_DIR/cannoli"
-PORT=$(( 20000 + RANDOM % 20000 ))
+PORT=$(( 20000 + RANDOM % 12000 ))
 TMP="$(mktemp -d)"
 MPID=""
 cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; pkill -9 -P "$MPID" 2>/dev/null; rm -rf "$TMP"; }

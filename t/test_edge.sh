@@ -8,7 +8,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ROOT/cannoli}"
 for tool in curl python3; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
-P=$(( 20000 + RANDOM % 15000 ))
+P=$(( 20000 + RANDOM % 12000 ))
 S="$(mktemp -d)"
 stop() { for pid in $(ss -ltnpH "sport = :$1" 2>/dev/null | grep -o "pid=[0-9]*" | cut -d= -f2 | sort -u); do kill -9 "$pid" 2>/dev/null; done; }
 cleanup() { for port in $(seq $P $((P + 14))); do stop $port; done; [ -n "$HPID" ] && kill $HPID 2>/dev/null; [ -n "$UPID" ] && kill $UPID 2>/dev/null; rm -rf "$S"; }
@@ -487,8 +487,11 @@ get $U/teacache/teapot > /dev/null; get $U/teacache/teapot > /dev/null; sleep 0.
 [ "$(grep -c '"GET /teacache/teapot HTTP/1.1" 418 .* cache=HIT$' "$S/access.log")" = 0 ] && [ "$(grep -c '"GET /teacache/teapot HTTP/1.1" 418 .* cache=MISS$' "$S/access.log")" = 2 ] \
   && pass "a non-200 response is not cached despite max-age" || fail "418 cached: $(grep teapot "$S/access.log" | tr '\n' '|')"
 get -r 0-3 $U/cached/count > /dev/null
-P1=$(get $U/cached/count)
-[ "$(curl -s -m 5 -X PURGE -o /dev/null -w '%{http_code}' $U/cached/count)" = 200 ] && [ "$(get $U/cached/count)" != "$P1" ] && pass "PURGE removes the entry (next GET fetches again)" || fail "purge"
+cached_as() { sleep 0.2; grep -c "\"GET /cached/count HTTP/1.1\" 200 .* cache=$1\$" "$S/access.log"; }
+get $U/cached/count > /dev/null; H1=$(cached_as HIT); M1=$(cached_as MISS)
+PC=$(curl -s -m 5 -X PURGE -o /dev/null -w '%{http_code}' $U/cached/count); get $U/cached/count > /dev/null
+H2=$(cached_as HIT); M2=$(cached_as MISS)
+[ "$PC" = 200 ] && [ "$H1" -ge 1 ] && [ "$H2" = "$H1" ] && [ "$M2" = $((M1 + 1)) ] && pass "PURGE removes the entry (next GET fetches again)" || fail "purge: status $PC, HIT $H1 then $H2, MISS $M1 then $M2"
 [ "$(curl -s -m 5 -X PURGE -o /dev/null -w '%{http_code}' $U/cached/nothing-here)" = 404 ] && pass "PURGE of something not cached: 404" || fail "purge 404"
 up $STALEB /health
 SA=$(get $U/stale/short); sleep 1.2; stop $STALEB; sleep 0.8

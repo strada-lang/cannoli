@@ -7,7 +7,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 for tool in curl python3 bc nc; do command -v $tool >/dev/null || { echo "SKIP: $tool not installed"; exit 0; }; done
 BIN="${BIN:-$ROOT/cannoli}"
-PORT=${PORT:-$(( 20000 + RANDOM % 20000 ))}
+PORT=${PORT:-$(( 20000 + RANDOM % 12000 ))}
 S="$(mktemp -d)"
 cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; rm -rf "$S"; }
 trap cleanup EXIT
@@ -40,7 +40,7 @@ for attempt in 1 2 3; do
   [ $UP = 1 ] && break
   echo "  (server did not start on port $PORT, attempt $attempt:)"; tail -5 hard.log | sed 's/^/    /'
   kill -9 $MPID 2>/dev/null; wait $MPID 2>/dev/null
-  NEWPORT=$(( 20000 + RANDOM % 20000 ))
+  NEWPORT=$(( 20000 + RANDOM % 12000 ))
   sed -i "s/^port = $PORT\$/port = $NEWPORT/" hard.conf
   PORT=$NEWPORT
 done

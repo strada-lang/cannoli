@@ -12,7 +12,7 @@ nm "$BIN" 2>/dev/null | grep -q nghttp2_session_server_new || { echo "SKIP: buil
 # four consecutive ports nobody is using (TCP), so a busy machine does not
 # make a server fail to start
 while :; do
-  P=$(( 20000 + RANDOM % 15000 ))
+  P=$(( 20000 + RANDOM % 12000 ))
   busy=0; for q in $P $((P+1)) $((P+2)) $((P+3)); do ss -ltnH "sport = :$q" 2>/dev/null | grep -q . && busy=1; done
   [ $busy = 0 ] && break
 done
