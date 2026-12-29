@@ -71,7 +71,8 @@ echo "$H" | grep -q '"status":"ok","workers":3' && pass "health: $H" || fail "he
 grep -q "READY=1 | MAINPID=$MPID" notify.log && pass "READY=1 with MAINPID" || fail "notify: $(cat notify.log)"
 
 echo "rate limit (5 per 2s)"
-sleep 2
+# (windows are fixed to the clock, time / 2: start counting at the beginning of one)
+W=$(( $(date +%s) / 2 )); while [ $(( $(date +%s) / 2 )) = $W ]; do sleep 0.05; done
 CODES=$(for i in 1 2 3 4 5 6 7; do curl -s -o /dev/null -w "%{http_code} " http://127.0.0.1:$P1/hello; done)
 echo "$CODES" | grep -q "^200 200 200 200 200 429 429" && pass "$CODES" || fail "codes: $CODES"
 C=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:$P1/healthz)
