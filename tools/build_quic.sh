@@ -13,6 +13,7 @@ NGHTTP3_SHA=228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
 NGTCP2=1.26.0
 NGTCP2_SHA=7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
 JOBS=$(nproc 2>/dev/null || echo 2)
+unset MAKEFLAGS MFLAGS MAKELEVEL   # the makes below are given -j themselves
 mkdir -p "$B/src" "$ROOT/vendor"
 fetch() {   # name version sha url
     f="$ROOT/vendor/$1-$2.tar.xz"

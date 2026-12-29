@@ -25,6 +25,17 @@ CC = gcc
 CFLAGS = -Wall -Wextra -fPIC -O2
 TARGET = cannoli_perl.so
 
+# One job per core, unless make is given -j itself. A make started by another
+# one shares that one's jobs.
+BUILD_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+ifeq ($(MAKELEVEL),0)
+MAKEFLAGS += -j$(BUILD_JOBS)
+endif
+# "make clean all" does one after the other
+ifneq ($(filter clean distclean reset uninstall,$(MAKECMDGOALS)),)
+.NOTPARALLEL:
+endif
+
 .PHONY: all clean test check-perl check-strada
 
 all: check-perl check-strada $(TARGET)

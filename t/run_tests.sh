@@ -9,6 +9,9 @@ CANNOLI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # Tests honor $STRADA (forwarded to build_test.sh); default: installed strada
 export STRADA="${STRADA:-strada}"
 
+# a make started here is one of its own, not part of a `make` that ran this
+unset MAKEFLAGS MFLAGS MAKELEVEL
+
 # Build cannoli first
 echo "Building Cannoli..."
 cd "$CANNOLI_DIR"

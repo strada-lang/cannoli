@@ -39,7 +39,7 @@ jobs:
             fi
           }
           step configure ./configure   # a plain "make" from a clean clone fails to link Strada's tools
-          step make make               # not -j: the Strada Makefile is not parallel-safe
+          step make make               # one job per core by itself
           step install sudo make install
 
       - name: Configure (every optional feature required, HTTP/3 libraries built)
